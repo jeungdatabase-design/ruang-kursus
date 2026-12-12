@@ -33,9 +33,11 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,12 +64,13 @@ import com.example.data.model.Jadwal
 import com.example.data.model.Modul
 import com.example.data.model.ModuleType
 import com.example.ui.components.AnimatedBar
+import com.example.ui.components.CompactFilterDropdown
 import com.example.ui.components.EmptyStateBox
 import com.example.ui.components.GhostButton
 import com.example.ui.components.HeroCard
 import com.example.ui.components.PremiumCard
 import com.example.ui.components.PrimaryButton
-import com.example.ui.components.SelectDropdown
+import com.example.ui.components.ScreenHeader
 import com.example.ui.components.StatTile
 import com.example.ui.components.StatusTag
 import com.example.ui.components.TagTone
@@ -118,29 +121,18 @@ fun AdminJadwalScreen(
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     item {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text("Jadwal pertemuan", style = MaterialTheme.typography.headlineLarge)
-            if (!sem?.nama.isNullOrBlank()) {
-              Text(
-                sem?.nama.orEmpty(),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-          }
-        }
+      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ScreenHeader(
+          eyebrow = "Agenda Akademik",
+          title = "Jadwal pertemuan",
+          subtitle = sem?.nama,
+        )
+        val hasClasses = state.k.isNotEmpty()
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           GhostButton(
             text = "Buat otomatis",
             onClick = onAutoGenerate,
+            enabled = hasClasses,
             modifier = Modifier.weight(1f),
             leadingIcon = Icons.Filled.AutoAwesome,
             testTag = "auto_schedule_button",
@@ -148,6 +140,7 @@ fun AdminJadwalScreen(
           PrimaryButton(
             text = "Tambah pertemuan",
             onClick = onAddMeeting,
+            enabled = hasClasses,
             modifier = Modifier.weight(1f),
             leadingIcon = Icons.Filled.Add,
             testTag = "add_meeting_button",
@@ -179,7 +172,7 @@ fun AdminJadwalScreen(
               shape = RoundedCornerShape(99.dp),
               color = bgColor,
               border = BorderStroke(1.dp, borderColor),
-              modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+              modifier = Modifier.defaultMinSize(minHeight = 48.dp),
             ) {
               Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -687,31 +680,25 @@ fun AdminModulScreen(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     item {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.Bottom,
-        ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text("Modul", style = MaterialTheme.typography.headlineLarge)
-            Text(
-              "Siswa belajar berurutan: modul berikutnya terbuka setelah yang sebelumnya selesai",
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ScreenHeader(
+          eyebrow = "Kurikulum & Materi",
+          title = "Modul",
+          subtitle = "Siswa belajar berurutan: modul berikutnya terbuka setelah yang sebelumnya selesai",
+          trailing = {
+            GhostButton(
+              text = "Kembali",
+              onClick = onBack,
+              leadingIcon = Icons.AutoMirrored.Filled.ArrowBack,
+              testTag = "modul_back_button",
             )
-          }
-          Spacer(Modifier.width(10.dp))
-          GhostButton(
-            text = "Kembali",
-            onClick = onBack,
-            leadingIcon = Icons.AutoMirrored.Filled.ArrowBack,
-            testTag = "modul_back_button",
-          )
-        }
+          },
+        )
+        val hasClasses = state.k.isNotEmpty()
         PrimaryButton(
           text = "Beri modul baru",
           onClick = onAddModule,
+          enabled = hasClasses,
           modifier = Modifier.fillMaxWidth(),
           testTag = "add_module_button",
         )
@@ -722,11 +709,10 @@ fun AdminModulScreen(
       item {
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          SelectDropdown(
-            label = "",
+          CompactFilterDropdown(
             selectedKey = effectiveClassId,
             options = classOptions,
             onSelect = onSelectClass,
@@ -747,9 +733,9 @@ fun AdminModulScreen(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        StatTile("Total modul", mods.size.toString(), Modifier.weight(1f))
-        StatTile("Siswa di kelas", students.size.toString(), Modifier.weight(1f))
-        StatTile("Tuntas", "$avgPercent%", Modifier.weight(1f))
+        StatTile("Total modul", mods.size.toString(), Modifier.weight(1f), icon = Icons.Filled.Book)
+        StatTile("Siswa di kelas", students.size.toString(), Modifier.weight(1f), icon = Icons.Filled.People)
+        StatTile("Tuntas", "$avgPercent%", Modifier.weight(1f), icon = Icons.Filled.CheckCircle)
       }
     }
 
@@ -757,8 +743,10 @@ fun AdminModulScreen(
       item {
         EmptyStateBox(
           icon = Icons.Filled.Book,
-          title = "Belum ada modul",
-          subtitle = "Ketuk “Beri modul baru” untuk membagikan materi teks, HTML, PDF, atau video.",
+          title = if (state.k.isEmpty()) "Belum ada kelas" else "Belum ada modul",
+          subtitle =
+            if (state.k.isEmpty()) "Buat kelas terlebih dahulu di menu Kelola Kelas sebelum menambahkan modul."
+            else "Ketuk “Beri modul baru” untuk membagikan materi teks, HTML, PDF, atau video.",
         )
       }
     } else {
@@ -861,14 +849,14 @@ fun AdminModulScreen(
                 IconButton(
                   onClick = { onMoveModule(modul.id, -1) },
                   enabled = index > 0,
-                  modifier = Modifier.size(44.dp).testTag("move_up_${modul.id}"),
+                  modifier = Modifier.size(48.dp).testTag("move_up_${modul.id}"),
                 ) {
                   Icon(Icons.Filled.ArrowUpward, contentDescription = "Naikkan urutan", modifier = Modifier.size(18.dp))
                 }
                 IconButton(
                   onClick = { onMoveModule(modul.id, 1) },
                   enabled = index < mods.lastIndex,
-                  modifier = Modifier.size(44.dp).testTag("move_down_${modul.id}"),
+                  modifier = Modifier.size(48.dp).testTag("move_down_${modul.id}"),
                 ) {
                   Icon(Icons.Filled.ArrowDownward, contentDescription = "Turunkan urutan", modifier = Modifier.size(18.dp))
                 }

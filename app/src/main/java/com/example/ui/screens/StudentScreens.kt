@@ -53,10 +53,12 @@ import com.example.data.model.Modul
 import com.example.data.model.ModuleType
 import com.example.ui.components.AnimatedBar
 import com.example.ui.components.EmptyStateBox
+import com.example.ui.components.GhostButton
 import com.example.ui.components.GoldButton
 import com.example.ui.components.HeroCard
 import com.example.ui.components.PremiumCard
 import com.example.ui.components.PrimaryButton
+import com.example.ui.components.ScreenHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.TagTone
 import com.example.ui.theme.LocalExtendedColors
@@ -93,14 +95,11 @@ fun StudentBelajarScreen(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     item {
-      Column {
-        Text("Halo, $firstName", style = MaterialTheme.typography.headlineLarge)
-        Text(
-          kelas?.nama ?: "Belum terdaftar di kelas",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
+      ScreenHeader(
+        eyebrow = "Portal Belajar",
+        title = "Halo, $firstName",
+        subtitle = kelas?.nama ?: "Belum terdaftar di kelas",
+      )
     }
 
     item {
@@ -166,11 +165,15 @@ fun StudentBelajarScreen(
         val isUnlocked = student != null && CourseHelpers.isModuleUnlocked(state, student.id, modul)
         val practice = CourseHelpers.modulePracticeLabel(state, modul)
 
+        val isNextActive = isUnlocked && !isDone && nextModule?.id == modul.id
         PremiumCard(
           modifier =
             Modifier.fillMaxWidth()
-              .alpha(if (isUnlocked) 1f else 0.7f)
+              .alpha(if (isUnlocked) 1f else 0.72f)
               .testTag("student_module_card_${modul.id}"),
+          borderColor =
+            if (isNextActive) ext.goldAccent.copy(alpha = 0.65f)
+            else MaterialTheme.colorScheme.outline,
           contentPadding = 12.dp,
           onClick = { onOpenModule(modul) },
         ) {
@@ -333,14 +336,11 @@ fun StudentJadwalScreen(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     item {
-      Column {
-        Text("Jadwal pertemuan", style = MaterialTheme.typography.headlineLarge)
-        Text(
-          "${kelas?.nama.orEmpty()} · ${sem?.nama.orEmpty()}",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
+      ScreenHeader(
+        eyebrow = "Agenda Saya",
+        title = "Jadwal pertemuan",
+        subtitle = "${kelas?.nama.orEmpty()} · ${sem?.nama.orEmpty()}",
+      )
     }
 
     item {
@@ -368,12 +368,20 @@ fun StudentJadwalScreen(
                 color = ext.heroAccent,
               )
             } else {
+              val targetUnlocked = CourseHelpers.isModuleUnlocked(state, student.id, nextMod)
               val allClassMods = CourseHelpers.modulesOf(state, nextMeeting.k)
               val targetIdx = allClassMods.indexOfFirst { it.id == nextMod.id }
-              val prereqs =
-                if (targetIdx >= 0) allClassMods.take(targetIdx + 1).filter { !CourseHelpers.isModuleDone(state, student.id, it.id) }
-                else emptyList()
-              val firstPending = prereqs.firstOrNull() ?: nextMod
+              val pendingUpToTarget =
+                if (targetIdx >= 0) {
+                  allClassMods.take(targetIdx + 1).filter { !CourseHelpers.isModuleDone(state, student.id, it.id) }
+                } else emptyList()
+              val firstPending =
+                if (targetUnlocked) nextMod
+                else {
+                  pendingUpToTarget.firstOrNull { CourseHelpers.isModuleUnlocked(state, student.id, it) }
+                    ?: pendingUpToTarget.firstOrNull()
+                    ?: nextMod
+                }
               Text(
                 "Wajib dipelajari sebelum praktik: ${nextMod.judul}",
                 style = MaterialTheme.typography.bodySmall,
@@ -391,7 +399,7 @@ fun StudentJadwalScreen(
               if (firstPending.id != nextMod.id) {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                  "${prereqs.size} modul perlu diselesaikan berurutan sebelum modul praktik.",
+                  "${pendingUpToTarget.size} modul perlu diselesaikan berurutan sebelum modul praktik.",
                   style = MaterialTheme.typography.bodySmall,
                   color = ext.heroMuted,
                 )
@@ -562,9 +570,33 @@ fun StudentTagihanScreen(
   state: CourseState,
   onCopyText: (String, String) -> Unit,
   onOpenConfirmTransfer: () -> Unit,
+  onExportPdf: () -> Unit,
+  onOpenChangePin: () -> Unit,
 ) {
   val ext = LocalExtendedColors.current
-  val student = remember(state.s, state.me) { CourseHelpers.findSiswa(state, state.me) } ?: return
+  val student = remember(state.s, state.me) { CourseHelpers.findSiswa(state, state.me) }
+  if (student == null) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize(),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      item {
+        ScreenHeader(
+          eyebrow = "Administrasi",
+          title = "Tagihan",
+        )
+      }
+      item {
+        EmptyStateBox(
+          icon = Icons.Filled.PriorityHigh,
+          title = "Data siswa tidak ditemukan",
+          subtitle = "Data akun Anda belum tersedia atau sudah berubah. Tarik layar untuk sinkronisasi atau hubungi instruktur.",
+        )
+      }
+    }
+    return
+  }
   val kelas = CourseHelpers.findKelas(state, student.kelas)
   val sem = CourseHelpers.activeSemester(state)
   val payments =
@@ -586,14 +618,11 @@ fun StudentTagihanScreen(
     verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
     item {
-      Column {
-        Text("Tagihan", style = MaterialTheme.typography.headlineLarge)
-        Text(
-          sem?.nama.orEmpty(),
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
+      ScreenHeader(
+        eyebrow = "Administrasi",
+        title = "Tagihan",
+        subtitle = sem?.nama.orEmpty(),
+      )
     }
 
     item {
@@ -693,6 +722,15 @@ fun StudentTagihanScreen(
               Text("+${CourseHelpers.rp(p.jumlah)}", style = MaterialTheme.typography.titleSmall, color = ext.okFg)
             }
           }
+        }
+        if (payments.isNotEmpty() || paidAmt > 0L) {
+          Spacer(Modifier.height(10.dp))
+          GhostButton(
+            text = "Cetak / Unduh Kwitansi PDF",
+            onClick = onExportPdf,
+            modifier = Modifier.fillMaxWidth(),
+            testTag = "student_export_pdf_button",
+          )
         }
       }
     }
@@ -865,6 +903,30 @@ fun StudentTagihanScreen(
               StatusTag(lbl, tone)
             }
           }
+        }
+      }
+    }
+
+    item {
+      PremiumCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text("Keamanan Akun", style = MaterialTheme.typography.titleMedium)
+            Text(
+              "Ubah PIN 4–6 digit untuk masuk ke aplikasi",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          GhostButton(
+            text = "Ganti PIN",
+            onClick = onOpenChangePin,
+            testTag = "student_change_pin_button",
+          )
         }
       }
     }

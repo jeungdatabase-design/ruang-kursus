@@ -22,16 +22,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,11 +51,11 @@ import com.example.ui.components.GhostButton
 import com.example.ui.components.HeroCard
 import com.example.ui.components.InitialAvatar
 import com.example.ui.components.PremiumCard
-import com.example.ui.components.PremiumFieldShape
+import com.example.ui.components.PremiumSearchField
 import com.example.ui.components.PrimaryButton
+import com.example.ui.components.ScreenHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.TagTone
-import com.example.ui.components.premiumFieldColors
 import com.example.ui.theme.LocalExtendedColors
 import com.example.util.CourseHelpers
 import kotlin.math.min
@@ -165,25 +161,18 @@ fun AdminBayarScreen(
     verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Bottom,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text("Pembayaran", style = MaterialTheme.typography.headlineLarge)
-          Text(
-            sem?.nama.orEmpty(),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+      ScreenHeader(
+        eyebrow = "Keuangan & Tagihan",
+        title = "Pembayaran",
+        subtitle = sem?.nama.orEmpty(),
+        trailing = {
+          PrimaryButton(
+            text = "Catat pembayaran",
+            onClick = onAddPayment,
+            testTag = "add_payment_button",
           )
-        }
-        PrimaryButton(
-          text = "Catat pembayaran",
-          onClick = onAddPayment,
-          testTag = "add_payment_button",
-        )
-      }
+        },
+      )
     }
 
     item {
@@ -288,22 +277,12 @@ fun AdminBayarScreen(
     }
 
     item {
-      OutlinedTextField(
+      PremiumSearchField(
         value = searchQuery,
         onValueChange = onSearchQueryChange,
-        placeholder = { Text("Cari nama siswa, kelas, atau catatan…") },
-        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-        trailingIcon = {
-          if (searchQuery.isNotEmpty()) {
-            IconButton(onClick = { onSearchQueryChange("") }) {
-              Icon(Icons.Filled.Close, contentDescription = "Bersihkan pencarian")
-            }
-          }
-        },
-        singleLine = true,
-        shape = PremiumFieldShape,
-        colors = premiumFieldColors(),
-        modifier = Modifier.fillMaxWidth().testTag("bayar_search_input"),
+        placeholder = "Cari nama siswa, kelas, atau catatan…",
+        modifier = Modifier.fillMaxWidth(),
+        testTag = "bayar_search_input",
       )
     }
 

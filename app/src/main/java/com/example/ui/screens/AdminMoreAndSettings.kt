@@ -63,6 +63,7 @@ import com.example.data.model.WaUiState
 import com.example.data.repository.SyncStatus
 import com.example.ui.components.HeroCard
 import com.example.ui.components.PremiumCard
+import com.example.ui.components.ScreenHeader
 import com.example.ui.components.SelectDropdown
 import com.example.ui.components.SheetHeader
 import com.example.ui.components.StatusTag
@@ -100,6 +101,14 @@ fun AdminMoreHubScreen(
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp),
     verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
+    item {
+      ScreenHeader(
+        eyebrow = "Pusat Kendali",
+        title = "Lainnya",
+        subtitle = "Akademik, otomasi, sinkronisasi, dan preferensi akun",
+      )
+    }
+
     // 1. Calm Executive Header & Summary Card
     item {
       HeroCard(contentPadding = 16.dp) {

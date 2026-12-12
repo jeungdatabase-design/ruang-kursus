@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
+import com.example.data.model.Absensi
 import com.example.data.model.CourseState
 import com.example.data.model.Jadwal
 import com.example.data.model.Kelas
@@ -117,10 +118,123 @@ object CourseHelpers {
     return "%02d:%02d".format(Locale.US, nh, nm)
   }
 
+  sealed interface VideoEmbedTarget {
+    data class Iframe(val embedUrl: String, val providerLabel: String) : VideoEmbedTarget
+    data class DirectVideo(val mediaUrl: String) : VideoEmbedTarget
+  }
+
   fun youtubeId(url: String?): String? {
     if (url.isNullOrBlank()) return null
     val match = Regex("(?:youtu\\.be/|v=|embed/|shorts/)([\\w-]{11})").find(url)
     return match?.groupValues?.getOrNull(1)
+  }
+
+  fun resolveVideoEmbed(rawUrl: String?): VideoEmbedTarget? {
+    val trimmed = rawUrl?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val hasScheme = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(trimmed)
+    val normalized =
+      when {
+        trimmed.startsWith("http://", ignoreCase = true) ||
+          trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+        hasScheme -> return null
+        else -> "https://$trimmed"
+      }
+
+    val yt = youtubeId(normalized)
+    if (yt != null) {
+      return VideoEmbedTarget.Iframe(
+        embedUrl = "https://www.youtube-nocookie.com/embed/$yt?rel=0&playsinline=1&modestbranding=1",
+        providerLabel = "Video YouTube ($yt)",
+      )
+    }
+
+    val driveId =
+      Regex("drive\\.google\\.com/(?:file/d/|open\\?id=)([a-zA-Z0-9_-]+)", RegexOption.IGNORE_CASE)
+        .find(normalized)
+        ?.groupValues
+        ?.getOrNull(1)
+    if (driveId != null) {
+      return VideoEmbedTarget.Iframe(
+        embedUrl = "https://drive.google.com/file/d/$driveId/preview",
+        providerLabel = "Video Google Drive",
+      )
+    }
+
+    val vimeoId =
+      Regex("(?:player\\.)?vimeo\\.com/(?:video/)?(\\d+)", RegexOption.IGNORE_CASE)
+        .find(normalized)
+        ?.groupValues
+        ?.getOrNull(1)
+    if (vimeoId != null) {
+      return VideoEmbedTarget.Iframe(
+        embedUrl = "https://player.vimeo.com/video/$vimeoId",
+        providerLabel = "Video Vimeo",
+      )
+    }
+
+    if (Regex("\\.(mp4|webm|m3u8|mov|ogg)(?:\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(normalized)) {
+      return VideoEmbedTarget.DirectVideo(mediaUrl = normalized)
+    }
+
+    return null
+  }
+
+  fun isSafeExternalUrlInput(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.any { it.isWhitespace() }) return false
+    val schemeMatch = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*):").find(trimmed)
+    if (schemeMatch != null) {
+      val scheme = schemeMatch.groupValues[1].lowercase(Locale.US)
+      if (scheme != "http" && scheme != "https") return false
+      val afterScheme = trimmed.substring(schemeMatch.value.length)
+      if (!afterScheme.startsWith("//")) return false
+      val host = afterScheme.drop(2).substringBefore('/').substringBefore('?').substringBefore('#')
+      return host.isNotBlank() && !host.startsWith('.')
+    }
+    return trimmed.contains('.')
+  }
+
+  fun htmlEscapeAttr(value: String): String =
+    value
+      .replace("&", "&amp;")
+      .replace("\"", "&quot;")
+      .replace("'", "&#39;")
+      .replace("<", "&lt;")
+      .replace(">", "&gt;")
+
+  private val DANGEROUS_BLOCK_TAG_REGEX =
+    Regex("<(script|iframe|frame|frameset|object|embed|applet)\\b[^>]*>[\\s\\S]*?</\\1\\s*>", RegexOption.IGNORE_CASE)
+  private val DANGEROUS_SELF_OR_UNCLOSED_TAG_REGEX =
+    Regex("<(?:script|iframe|frame|frameset|object|embed|applet|base)\\b[^>]*>", RegexOption.IGNORE_CASE)
+  private val META_REFRESH_REGEX =
+    Regex("<meta\\b[^>]*http-equiv\\s*=\\s*[\"']?\\s*refresh\\b[^>]*>", RegexOption.IGNORE_CASE)
+  private val ANY_HTML_TAG_REGEX = Regex("<([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>")
+  private val INLINE_EVENT_ATTR_REGEX =
+    Regex("\\s+on[a-zA-Z]+\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)", RegexOption.IGNORE_CASE)
+  private val DANGEROUS_URI_ATTR_REGEX =
+    Regex(
+      "(href|src|action|formaction|poster)\\s*=\\s*([\"']?)\\s*(?:javascript|vbscript|data\\s*:\\s*text/html)\\s*:[^\"'>\\s]*\\2",
+      RegexOption.IGNORE_CASE,
+    )
+
+  fun sanitizeModuleHtml(raw: String): String {
+    if (raw.isBlank()) return raw
+    var cleaned = DANGEROUS_BLOCK_TAG_REGEX.replace(raw, "")
+    cleaned = DANGEROUS_SELF_OR_UNCLOSED_TAG_REGEX.replace(cleaned, "")
+    cleaned = META_REFRESH_REGEX.replace(cleaned, "")
+    return ANY_HTML_TAG_REGEX.replace(cleaned) { match ->
+      val tagName = match.groupValues[1]
+      var attrs = match.groupValues[2]
+      attrs = INLINE_EVENT_ATTR_REGEX.replace(attrs, "")
+      attrs = DANGEROUS_URI_ATTR_REGEX.replace(attrs) { attrMatch ->
+        val attr = attrMatch.groupValues[1]
+        val quote = attrMatch.groupValues[2]
+        "$attr=$quote#$quote"
+      }
+      "<$tagName$attrs>"
+    }
   }
 
   fun normalizeWhatsAppPhone(hp: String): String {
@@ -202,6 +316,51 @@ object CourseHelpers {
     )
   }
 
+  fun deleteStudentCleanup(state: CourseState, studentId: String): CourseState {
+    return state.copy(
+      s = state.s.filterNot { it.id == studentId },
+      p = state.p.filterNot { it.siswa == studentId },
+      kf = state.kf.filterNot { it.siswa == studentId },
+      a = state.a.map { a ->
+        if (studentId in a.p) a.copy(p = a.p.filterNot { it == studentId }) else a
+      },
+      done = state.done - studentId,
+    )
+  }
+
+  fun isDuplicateStudentPhone(
+    state: CourseState,
+    phone: String,
+    excludeStudentId: String? = null,
+  ): Boolean {
+    val normalized = normalizeWhatsAppPhone(phone)
+    if (normalized.isBlank()) return false
+    return state.s.any { it.id != excludeStudentId && normalizeWhatsAppPhone(it.hp) == normalized }
+  }
+
+  fun usedClassSeats(
+    state: CourseState,
+    classId: String,
+    excludeStudentId: String? = null,
+  ): Int {
+    if (classId.isBlank()) return 0
+    return state.s.count { it.kelas == classId && it.id != excludeStudentId }
+  }
+
+  fun belongsToActiveSemester(state: CourseState, absensi: Absensi): Boolean {
+    if (absensi.sem.isNotBlank()) return absensi.sem == state.cur
+    if (state.cur.isBlank()) return true
+    val active = activeSemester(state) ?: return true
+    if (state.sem.size <= 1) return true
+    if (active.mulai.isNotBlank() && active.selesai.isNotBlank() && absensi.d.isNotBlank()) {
+      return absensi.d >= active.mulai && absensi.d <= active.selesai
+    }
+    return false
+  }
+
+  fun attendanceOf(state: CourseState, classId: String): List<Absensi> =
+    state.a.filter { it.k == classId && belongsToActiveSemester(state, it) }
+
   fun csvEscape(value: String): String {
     val needsQuotes = value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r')
     val escaped = value.replace("\"", "\"\"")
@@ -247,12 +406,13 @@ object CourseHelpers {
     val kelas = findKelas(state, classId)
     val sem = activeSemester(state)
     val students = state.s.filter { it.kelas == classId }
-    val attendanceDates = state.a.filter { it.k == classId }.map { it.d }.distinct().sorted()
+    val semAttendance = attendanceOf(state, classId)
+    val attendanceDates = semAttendance.map { it.d }.distinct().sorted()
     val sb = StringBuilder()
     sb.appendLine("REKAP ABSENSI - ${csvEscape(kelas?.nama ?: "-")} (${csvEscape(sem?.nama.orEmpty())})")
     val header = listOf("Nama Siswa", "Total Hadir", "Total Pertemuan Tercatat", "Persentase") + attendanceDates
     sb.appendLine(header.joinToString(",") { csvEscape(it) })
-    val recordsByDate = state.a.filter { it.k == classId }.associateBy { it.d }
+    val recordsByDate = semAttendance.associateBy { it.d }
     students.forEach { s ->
       var hadirCount = 0
       val marks =
@@ -306,7 +466,73 @@ object CourseHelpers {
     val list = modulesOf(state, modul.k)
     val idx = list.indexOfFirst { it.id == modul.id }
     if (idx <= 0) return true
-    return list.take(idx).all { isModuleDone(state, studentId, it.id) }
+    if (isModuleDone(state, studentId, modul.id)) return true
+    return isModuleDone(state, studentId, list[idx - 1].id)
+  }
+
+  enum class ModuleFieldError { CLASS, JUDUL, LINK, PDF_FILE, ISI }
+
+  data class ModuleValidationResult(val field: ModuleFieldError, val message: String)
+
+  fun validateModuleInput(
+    classId: String,
+    tipe: String,
+    judul: String,
+    isi: String,
+    link: String,
+    fileData: String,
+  ): ModuleValidationResult? {
+    if (classId.isBlank()) {
+      return ModuleValidationResult(ModuleFieldError.CLASS, "Buat kelas terlebih dahulu sebelum menambah modul")
+    }
+    if (judul.isBlank()) {
+      return ModuleValidationResult(ModuleFieldError.JUDUL, "Judul modul wajib diisi")
+    }
+    val cleanLink = link.trim()
+    if (cleanLink.isNotBlank() && !isSafeExternalUrlInput(cleanLink)) {
+      return ModuleValidationResult(ModuleFieldError.LINK, "Tautan URL tidak valid (gunakan http:// atau https://)")
+    }
+    return when (tipe) {
+      "video" -> {
+        if (cleanLink.isBlank()) {
+          ModuleValidationResult(ModuleFieldError.LINK, "Tautan video wajib diisi")
+        } else {
+          null
+        }
+      }
+      "pdf" -> {
+        if (fileData.isBlank() && cleanLink.isBlank()) {
+          ModuleValidationResult(ModuleFieldError.PDF_FILE, "Pilih file PDF atau isi tautan PDF eksternal")
+        } else {
+          null
+        }
+      }
+      "html" -> {
+        if (isi.isBlank() && cleanLink.isBlank()) {
+          ModuleValidationResult(ModuleFieldError.ISI, "Kode HTML materi atau tautan pendukung wajib diisi")
+        } else {
+          null
+        }
+      }
+      else -> {
+        if (isi.isBlank() && cleanLink.isBlank()) {
+          ModuleValidationResult(ModuleFieldError.ISI, "Isi materi teks atau tautan pendukung wajib diisi")
+        } else {
+          null
+        }
+      }
+    }
+  }
+
+  fun validateStudentPinChange(oldPin: String, newPin: String, confirmPin: String): String? {
+    val cleanOld = oldPin.trim()
+    val cleanNew = newPin.trim()
+    val cleanConfirm = confirmPin.trim()
+    if (cleanOld.isEmpty()) return "Isi PIN lama Anda"
+    if (!Regex("^[0-9]{4,6}$").matches(cleanNew)) return "PIN baru harus 4 sampai 6 digit angka"
+    if (cleanNew == cleanOld) return "PIN baru harus berbeda dari PIN lama"
+    if (cleanNew != cleanConfirm) return "Konfirmasi PIN baru tidak cocok"
+    return null
   }
 
   fun scheduleOf(state: CourseState, classId: String): List<Jadwal> =
@@ -450,10 +676,35 @@ object CourseHelpers {
     return "${r.bank} ${r.no}"
   }
 
+  private fun calculateInSampleSize(width: Int, height: Int, maxDim: Int): Int {
+    if (maxDim <= 0) return 1
+    val maxSide = max(width, height)
+    if (maxSide <= maxDim) return 1
+    var sampleSize = 1
+    while ((maxSide / sampleSize) > maxDim * 2) {
+      sampleSize *= 2
+    }
+    if ((maxSide / sampleSize) > maxDim) {
+      sampleSize *= 2
+    }
+    return sampleSize.coerceAtLeast(1)
+  }
+
   fun compressImageUriToDataUri(context: Context, uri: Uri, maxDim: Int = 900): String? {
     return runCatching {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { stream ->
-          val original = BitmapFactory.decodeStream(stream) ?: return@runCatching null
+          BitmapFactory.decodeStream(stream, null, boundsOpts)
+        }
+        val sampleSize =
+          if (boundsOpts.outWidth > 0 && boundsOpts.outHeight > 0) {
+            calculateInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, maxDim)
+          } else {
+            1
+          }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+          val original = BitmapFactory.decodeStream(stream, null, decodeOpts) ?: return@runCatching null
           val scale = min(1f, maxDim.toFloat() / max(original.width, original.height).toFloat())
           val w = (original.width * scale).roundToInt().coerceAtLeast(1)
           val h = (original.height * scale).roundToInt().coerceAtLeast(1)
@@ -470,13 +721,22 @@ object CourseHelpers {
       .getOrNull()
   }
 
-  fun decodeDataUriBitmap(dataUri: String): Bitmap? {
+  fun decodeDataUriBitmap(dataUri: String, maxDim: Int = 1080): Bitmap? {
     if (dataUri.isBlank()) return null
     return runCatching {
         val base64 = dataUri.substringAfter("base64,", "")
         if (base64.isEmpty()) return null
         val bytes = Base64.decode(base64, Base64.DEFAULT)
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        val sampleSize =
+          if (boundsOpts.outWidth > 0 && boundsOpts.outHeight > 0) {
+            calculateInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, maxDim)
+          } else {
+            1
+          }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
       }
       .getOrNull()
   }

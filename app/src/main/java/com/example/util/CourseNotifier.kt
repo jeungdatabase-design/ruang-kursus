@@ -19,6 +19,8 @@ import java.io.File
 object CourseNotifier {
   private const val CHANNEL_ID = "ruang_kursus_reminders"
   private const val CHANNEL_NAME = "Jadwal & Status Pembayaran"
+  private const val ADMIN_CHANNEL_ID = "ruang_kursus_admin_alerts"
+  private const val ADMIN_CHANNEL_NAME = "Notifikasi Admin & Transfer"
 
   fun ensureChannel(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -26,9 +28,16 @@ object CourseNotifier {
       if (nm.getNotificationChannel(CHANNEL_ID) == null) {
         val channel =
           NotificationChannel(CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT).apply {
-            description = "Pengingat jadwal pertemuan hari ini dan pembaruan konfirmasi transfer"
+            description = "Pengingat jadwal pertemuan hari ini, modul baru, dan status konfirmasi transfer"
           }
         nm.createNotificationChannel(channel)
+      }
+      if (nm.getNotificationChannel(ADMIN_CHANNEL_ID) == null) {
+        val adminChannel =
+          NotificationChannel(ADMIN_CHANNEL_ID, ADMIN_CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Pemberitahuan konfirmasi transfer siswa dan jadwal mengajar hari ini"
+          }
+        nm.createNotificationChannel(adminChannel)
       }
     }
   }
@@ -41,6 +50,26 @@ object CourseNotifier {
 
   fun notifyStudent(
     context: Context,
+    notificationId: Int,
+    title: String,
+    message: String,
+  ) {
+    notifyWithChannel(context, CHANNEL_ID, NotificationCompat.PRIORITY_DEFAULT, notificationId, title, message)
+  }
+
+  fun notifyAdmin(
+    context: Context,
+    notificationId: Int,
+    title: String,
+    message: String,
+  ) {
+    notifyWithChannel(context, ADMIN_CHANNEL_ID, NotificationCompat.PRIORITY_HIGH, notificationId, title, message)
+  }
+
+  private fun notifyWithChannel(
+    context: Context,
+    channelId: String,
+    priority: Int,
     notificationId: Int,
     title: String,
     message: String,
@@ -59,18 +88,29 @@ object CourseNotifier {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
     val notification =
-      NotificationCompat.Builder(context, CHANNEL_ID)
+      NotificationCompat.Builder(context, channelId)
         .setSmallIcon(R.mipmap.ic_launcher_round)
         .setContentTitle(title)
         .setContentText(message)
         .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setPriority(priority)
         .setContentIntent(pi)
         .setAutoCancel(true)
         .build()
 
     runCatching {
       NotificationManagerCompat.from(context).notify(notificationId, notification)
+    }
+  }
+
+  fun clearTempCaches(context: Context) {
+    runCatching {
+      File(context.cacheDir, "exports").listFiles()?.forEach { it.delete() }
+      context.cacheDir.listFiles()?.forEach { file ->
+        if (file.isFile && file.name.startsWith("rk_pdf_") && file.name.endsWith(".pdf")) {
+          file.delete()
+        }
+      }
     }
   }
 
@@ -82,6 +122,12 @@ object CourseNotifier {
   ): Boolean {
     return runCatching {
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val cutoffMs = System.currentTimeMillis() - 60 * 60 * 1000L
+        exportDir.listFiles()?.forEach { existing ->
+          if (existing.isFile && (existing.name == fileName || existing.lastModified() < cutoffMs)) {
+            existing.delete()
+          }
+        }
         val file = File(exportDir, fileName)
         // UTF-8 BOM so Excel opens Indonesian characters cleanly
         file.writeBytes(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + csvContent.toByteArray(Charsets.UTF_8))
@@ -89,6 +135,26 @@ object CourseNotifier {
         val shareIntent =
           Intent(Intent.ACTION_SEND).apply {
             type = "text/csv"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, chooserTitle)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          }
+        context.startActivity(Intent.createChooser(shareIntent, chooserTitle))
+        true
+      }
+      .getOrDefault(false)
+  }
+
+  fun sharePdf(
+    context: Context,
+    pdfFile: File,
+    chooserTitle: String,
+  ): Boolean {
+    return runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)
+        val shareIntent =
+          Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, chooserTitle)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

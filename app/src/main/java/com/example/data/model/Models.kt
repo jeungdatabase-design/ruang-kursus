@@ -52,6 +52,7 @@ data class Pembayaran(
 data class Absensi(
   val d: String = "",
   val k: String = "",
+  val sem: String = "",
   val p: List<String> = emptyList(),
 )
 
@@ -194,6 +195,9 @@ data class WaConfig(
   val tagHari: Int? = null,
   val pTagih: String? = null,
   val pLunas: String? = null,
+  val welcomeAuto: Boolean? = null,
+  val appLink: String? = null,
+  val pDaftar: String? = null,
   val adaToken: Boolean = false,
 )
 

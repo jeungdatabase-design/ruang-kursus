@@ -27,10 +27,9 @@ import com.example.data.model.ThemeMode
 import com.example.data.model.WaConfig
 import com.example.data.model.WaUiState
 import com.example.data.model.WelcomeWaSettings
-import com.example.data.remote.PendingChange
-import com.example.data.remote.PendingDelete
 import com.example.data.remote.SessionExpiredException
 import com.example.data.remote.SupabaseClient
+import com.example.sync.BackgroundSyncScheduler
 import com.example.util.CourseHelpers
 import com.example.util.CourseNotifier
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +50,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.Calendar
+import java.util.concurrent.atomic.AtomicLong
 
 data class SyncStatus(
   val isOnline: Boolean = true,
@@ -60,7 +60,20 @@ data class SyncStatus(
   val syncError: String? = null,
 )
 
-class CourseRepository(context: Context) {
+class CourseRepository private constructor(context: Context) {
+  companion object {
+    private const val FOREGROUND_POLL_INTERVAL_MS = 25_000L
+    private const val INIT_SEED_MARKER = "_init_"
+
+    @Volatile private var INSTANCE: CourseRepository? = null
+
+    fun getInstance(context: Context): CourseRepository =
+      INSTANCE
+        ?: synchronized(this) {
+          INSTANCE ?: CourseRepository(context.applicationContext).also { INSTANCE = it }
+        }
+  }
+
   private val appContext = context.applicationContext
   private val db = AppDatabase.getInstance(appContext)
   private val dao = db.cacheDao()
@@ -68,7 +81,13 @@ class CourseRepository(context: Context) {
   private val api = SupabaseClient()
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val syncMutex = Mutex()
+  private val cacheWriteMutex = Mutex()
+  private val adminStateRevision = AtomicLong(0L)
+  @Volatile private var latestPersistedRevision: Long = 0L
+  @Volatile private var pendingPersistJob: Job? = null
   private var debouncedSyncJob: Job? = null
+  private var foregroundPollingJob: Job? = null
+  @Volatile private var isForegroundActive: Boolean = false
 
   private val _state = MutableStateFlow(CourseState())
   val state: StateFlow<CourseState> = _state.asStateFlow()
@@ -100,6 +119,8 @@ class CourseRepository(context: Context) {
   private var currentToken: String = ""
   @Volatile private var localFonnteToken: String = ""
   @Volatile private var lastCachedRowsMap: Map<String, RowPayload> = emptyMap()
+  @Volatile private var lastSyncedSnapMap: Map<String, RowPayload> = emptyMap()
+  @Volatile private var lastSerializedState: CourseState? = null
 
   init {
     observeConnectivity()
@@ -126,9 +147,19 @@ class CourseRepository(context: Context) {
               map[it.rowKey] = payload
               payload
             }
-          lastCachedRowsMap = map
+          val snapRows = dao.getSyncedSnapshot()
+          val snapMap = LinkedHashMap<String, RowPayload>(snapRows.size)
+          for (s in snapRows) {
+            snapMap[s.rowKey] = RowPayload(s.kind, s.rowId, s.pos, s.dataJson)
+          }
           val parsed = withContext(Dispatchers.Default) { api.parseStateFromRows(payloads, meta.role, meta.uid) }
-          _state.value = ensureDefaultSemesterIfAdmin(parsed)
+          val ensured = ensureDefaultSemesterIfAdmin(parsed)
+          cacheWriteMutex.withLock {
+            lastCachedRowsMap = map
+            lastSyncedSnapMap = snapMap
+            lastSerializedState = ensured
+          }
+          _state.value = ensured
           refreshPendingCount()
         }
         val pendingWaAction = dao.getPendingStudentActions().lastOrNull { it.actionType == "wa_save" }
@@ -145,6 +176,7 @@ class CourseRepository(context: Context) {
               isPendingSync = pendingWaAction != null,
             )
         }
+        BackgroundSyncScheduler.ensureScheduled(appContext)
         _isBootstrapping.value = false
         // Background sync with server
         syncNow(silent = true)
@@ -152,6 +184,51 @@ class CourseRepository(context: Context) {
         _isBootstrapping.value = false
       }
     }
+  }
+
+  suspend fun awaitBootstrap() {
+    _isBootstrapping.first { !it }
+  }
+
+  fun hasActiveSession(): Boolean = currentToken.isNotBlank() && _state.value.auth
+
+  fun setForegroundActive(active: Boolean) {
+    isForegroundActive = active
+    if (active) {
+      if (currentToken.isNotBlank()) {
+        BackgroundSyncScheduler.ensureScheduled(appContext)
+        scope.launch {
+          awaitBootstrap()
+          if (isForegroundActive && currentToken.isNotBlank()) {
+            syncNow(silent = true)
+          }
+        }
+      }
+      startForegroundPolling()
+    } else {
+      foregroundPollingJob?.cancel()
+      foregroundPollingJob = null
+    }
+  }
+
+  private fun startForegroundPolling() {
+    if (foregroundPollingJob?.isActive == true) return
+    foregroundPollingJob =
+      scope.launch {
+        while (isForegroundActive) {
+          delay(FOREGROUND_POLL_INTERVAL_MS)
+          if (!isForegroundActive) break
+          if (
+            currentToken.isNotBlank() &&
+              _syncStatus.value.isOnline &&
+              !_syncStatus.value.isSyncing &&
+              computePendingAdminDiffCount() == 0 &&
+              dao.getPendingStudentActions().isEmpty()
+          ) {
+            syncNow(silent = true)
+          }
+        }
+      }
   }
 
   private fun observeConnectivity() {
@@ -219,13 +296,19 @@ class CourseRepository(context: Context) {
           lastSyncMs = System.currentTimeMillis(),
           syncError = null,
         )
+      BackgroundSyncScheduler.ensureScheduled(appContext)
       val needsDefaultSemSync = parsed.role == "admin" && loaded.rows.none { it.kind == "sem" }
       scope.launch {
         persistFullCacheAndSnapshot(parsed)
         if (needsDefaultSemSync) {
           scheduleAdminSync()
         }
-        if (parsed.role == "siswa") {
+        if (parsed.role == "admin") {
+          loadWa(silent = true)
+          seedAdminConfirmationsOnLogin(parsed)
+          checkAndNotifyAdminUpdates(CourseState(), parsed)
+        } else if (parsed.role == "siswa") {
+          seedStudentModulesOnLogin(parsed)
           checkAndNotifyStudentUpdates(CourseState(), parsed)
         }
       }
@@ -257,11 +340,22 @@ class CourseRepository(context: Context) {
 
   private suspend fun clearSession() {
     debouncedSyncJob?.cancel()
+    pendingPersistJob?.cancel()
+    foregroundPollingJob?.cancel()
+    foregroundPollingJob = null
+    BackgroundSyncScheduler.cancel(appContext)
+    adminStateRevision.incrementAndGet()
+    latestPersistedRevision = 0L
     currentToken = ""
     localFonnteToken = ""
-    lastCachedRowsMap = emptyMap()
+    cacheWriteMutex.withLock {
+      lastCachedRowsMap = emptyMap()
+      lastSyncedSnapMap = emptyMap()
+      lastSerializedState = null
+    }
     sessionStore.clearAuth()
     dao.clearAll()
+    CourseNotifier.clearTempCaches(appContext)
     _state.value = CourseState()
     _waState.value = WaUiState(welcomeSettings = _waState.value.welcomeSettings)
     _activeInstructor.value = ""
@@ -298,69 +392,134 @@ class CourseRepository(context: Context) {
   }
 
   private suspend fun persistFullCacheAndSnapshot(state: CourseState) {
-    val serialized = withContext(Dispatchers.Default) { api.serializeStateToRows(state) }
-    val cachedEntities =
-      serialized.map { (key, payload) ->
-        CachedRowEntity(
-          rowKey = key,
-          kind = payload.kind,
-          rowId = payload.id,
-          pos = payload.pos,
-          dataJson = payload.dataJson,
-        )
+    cacheWriteMutex.withLock {
+      val serialized =
+        withContext(Dispatchers.Default) {
+          api.serializeStateToRows(state, lastSerializedState, lastCachedRowsMap)
+        }
+      val prevCached = lastCachedRowsMap
+      if (prevCached.isEmpty()) {
+        val cachedEntities =
+          serialized.map { (key, payload) ->
+            CachedRowEntity(
+              rowKey = key,
+              kind = payload.kind,
+              rowId = payload.id,
+              pos = payload.pos,
+              dataJson = payload.dataJson,
+            )
+          }
+        dao.replaceCachedRows(cachedEntities)
+      } else {
+        val upserts = mutableListOf<CachedRowEntity>()
+        for ((key, nowPayload) in serialized) {
+          val old = prevCached[key]
+          if (old == null || old.dataJson != nowPayload.dataJson || old.pos != nowPayload.pos) {
+            upserts.add(
+              CachedRowEntity(
+                rowKey = key,
+                kind = nowPayload.kind,
+                rowId = nowPayload.id,
+                pos = nowPayload.pos,
+                dataJson = nowPayload.dataJson,
+              )
+            )
+          }
+        }
+        val deletes = prevCached.keys.filter { !serialized.containsKey(it) }
+        if (upserts.isNotEmpty() || deletes.isNotEmpty()) {
+          dao.syncCachedRowsIncremental(upserts, deletes)
+        }
       }
-    val snapEntities =
-      serialized.map { (key, payload) ->
-        SyncedSnapshotEntity(
-          rowKey = key,
-          kind = payload.kind,
-          rowId = payload.id,
-          pos = payload.pos,
-          dataJson = payload.dataJson,
-        )
+
+      val prevSnap = lastSyncedSnapMap
+      if (prevSnap.isEmpty()) {
+        val snapEntities =
+          serialized.map { (key, payload) ->
+            SyncedSnapshotEntity(
+              rowKey = key,
+              kind = payload.kind,
+              rowId = payload.id,
+              pos = payload.pos,
+              dataJson = payload.dataJson,
+            )
+          }
+        dao.replaceSyncedSnapshot(snapEntities)
+      } else {
+        val snapUpserts = mutableListOf<SyncedSnapshotEntity>()
+        for ((key, nowPayload) in serialized) {
+          val old = prevSnap[key]
+          if (old == null || old.dataJson != nowPayload.dataJson || old.pos != nowPayload.pos) {
+            snapUpserts.add(
+              SyncedSnapshotEntity(
+                rowKey = key,
+                kind = nowPayload.kind,
+                rowId = nowPayload.id,
+                pos = nowPayload.pos,
+                dataJson = nowPayload.dataJson,
+              )
+            )
+          }
+        }
+        val snapDeletes = prevSnap.keys.filter { !serialized.containsKey(it) }
+        if (snapUpserts.isNotEmpty() || snapDeletes.isNotEmpty()) {
+          dao.syncSyncedSnapshotIncremental(snapUpserts, snapDeletes)
+        }
       }
-    lastCachedRowsMap = serialized
-    dao.replaceCachedRows(cachedEntities)
-    dao.replaceSyncedSnapshot(snapEntities)
+
+      lastCachedRowsMap = serialized
+      lastSyncedSnapMap = serialized
+      lastSerializedState = state
+    }
   }
 
-  private suspend fun persistCachedRowsOnly(state: CourseState) {
-    val serialized = withContext(Dispatchers.Default) { api.serializeStateToRows(state) }
-    val prev = lastCachedRowsMap
-    if (prev.isEmpty()) {
-      val cachedEntities =
-        serialized.map { (key, payload) ->
-          CachedRowEntity(
-            rowKey = key,
-            kind = payload.kind,
-            rowId = payload.id,
-            pos = payload.pos,
-            dataJson = payload.dataJson,
+  private suspend fun persistCachedRowsOnly(state: CourseState, revision: Long? = null) {
+    cacheWriteMutex.withLock {
+      if (revision != null && revision < latestPersistedRevision) return@withLock
+      val serialized =
+        withContext(Dispatchers.Default) {
+          api.serializeStateToRows(state, lastSerializedState, lastCachedRowsMap)
+        }
+      val prev = lastCachedRowsMap
+      if (prev.isEmpty()) {
+        val cachedEntities =
+          serialized.map { (key, payload) ->
+            CachedRowEntity(
+              rowKey = key,
+              kind = payload.kind,
+              rowId = payload.id,
+              pos = payload.pos,
+              dataJson = payload.dataJson,
+            )
+          }
+        lastCachedRowsMap = serialized
+        lastSerializedState = state
+        if (revision != null) latestPersistedRevision = revision
+        dao.replaceCachedRows(cachedEntities)
+        return@withLock
+      }
+      val upserts = mutableListOf<CachedRowEntity>()
+      for ((key, nowPayload) in serialized) {
+        val old = prev[key]
+        if (old == null || old.dataJson != nowPayload.dataJson || old.pos != nowPayload.pos) {
+          upserts.add(
+            CachedRowEntity(
+              rowKey = key,
+              kind = nowPayload.kind,
+              rowId = nowPayload.id,
+              pos = nowPayload.pos,
+              dataJson = nowPayload.dataJson,
+            )
           )
         }
-      lastCachedRowsMap = serialized
-      dao.replaceCachedRows(cachedEntities)
-      return
-    }
-    val upserts = mutableListOf<CachedRowEntity>()
-    for ((key, nowPayload) in serialized) {
-      val old = prev[key]
-      if (old == null || old.dataJson != nowPayload.dataJson || old.pos != nowPayload.pos) {
-        upserts.add(
-          CachedRowEntity(
-            rowKey = key,
-            kind = nowPayload.kind,
-            rowId = nowPayload.id,
-            pos = nowPayload.pos,
-            dataJson = nowPayload.dataJson,
-          )
-        )
       }
-    }
-    val deletes = prev.keys.filter { !serialized.containsKey(it) }
-    lastCachedRowsMap = serialized
-    if (upserts.isNotEmpty() || deletes.isNotEmpty()) {
-      dao.syncCachedRowsIncremental(upserts, deletes)
+      val deletes = prev.keys.filter { !serialized.containsKey(it) }
+      lastCachedRowsMap = serialized
+      lastSerializedState = state
+      if (revision != null) latestPersistedRevision = revision
+      if (upserts.isNotEmpty() || deletes.isNotEmpty()) {
+        dao.syncCachedRowsIncremental(upserts, deletes)
+      }
     }
   }
 
@@ -368,12 +527,14 @@ class CourseRepository(context: Context) {
     val current = _state.value
     if (!current.auth || current.role != "admin") return
     val updated = transform(current)
+    val rev = adminStateRevision.incrementAndGet()
     _state.value = updated
-    scope.launch {
-      persistCachedRowsOnly(updated)
-      refreshPendingCount()
-      scheduleAdminSync()
-    }
+    pendingPersistJob =
+      scope.launch {
+        persistCachedRowsOnly(updated, rev)
+        refreshPendingCount()
+        scheduleAdminSync()
+      }
   }
 
   private fun scheduleAdminSync() {
@@ -389,25 +550,42 @@ class CourseRepository(context: Context) {
     if (currentToken.isBlank()) return
     syncMutex.withLock {
       if (currentToken.isBlank()) return
+      pendingPersistJob?.join()
       _syncStatus.value = _syncStatus.value.copy(isSyncing = true, syncError = null)
       try {
+        val revBeforeFlush = adminStateRevision.get()
         val currentState = _state.value
+        var adminHandledPull = false
         if (currentState.auth && currentState.role == "admin") {
-          flushAdminChangesLocked()
+          adminHandledPull = flushAdminChangesLocked(currentState, revBeforeFlush)
           flushPendingWaSaveLocked()
         } else if (currentState.auth && currentState.role == "siswa") {
           flushStudentActionsLocked()
         }
 
+        if (adminHandledPull) {
+          refreshPendingCount()
+          return
+        }
+
         // Now check if there are still pending items; if none, pull fresh server state!
         val remainingPending = computePendingAdminDiffCount() + dao.getPendingStudentActions().size
-        if (remainingPending == 0) {
+        if (remainingPending == 0 && adminStateRevision.get() == revBeforeFlush) {
           val loaded = api.load(currentToken)
           sessionStore.saveAuth(currentToken, loaded.role, loaded.uid)
           val fresh =
-            ensureDefaultSemesterIfAdmin(
-              api.parseStateFromRows(loaded.rows, loaded.role, loaded.uid)
-            )
+            withContext(Dispatchers.Default) {
+              ensureDefaultSemesterIfAdmin(
+                api.parseStateFromRows(loaded.rows, loaded.role, loaded.uid)
+              )
+            }
+          if (adminStateRevision.get() != revBeforeFlush) {
+            // Admin edited local state while network load was in flight; preserve local edit and reschedule sync
+            refreshPendingCount()
+            _syncStatus.value = _syncStatus.value.copy(isSyncing = false)
+            scheduleAdminSync()
+            return
+          }
           persistFullCacheAndSnapshot(fresh)
           _state.value = fresh
           _syncStatus.value =
@@ -417,7 +595,9 @@ class CourseRepository(context: Context) {
               lastSyncMs = System.currentTimeMillis(),
               syncError = null,
             )
-          if (fresh.role == "siswa") {
+          if (fresh.role == "admin") {
+            checkAndNotifyAdminUpdates(currentState, fresh)
+          } else if (fresh.role == "siswa") {
             checkAndNotifyStudentUpdates(currentState, fresh)
           }
         } else {
@@ -440,54 +620,94 @@ class CourseRepository(context: Context) {
     }
   }
 
-  private suspend fun flushAdminChangesLocked() {
-    val cachedMap = dao.getAllCachedRows().associateBy { it.rowKey }
-    val snapMap = dao.getSyncedSnapshot().associateBy { it.rowKey }
-    val changes = mutableListOf<PendingChange>()
-    val deletes = mutableListOf<PendingDelete>()
+  private suspend fun persistSyncedSnapshotOnly(rowsMap: Map<String, RowPayload>) {
+    cacheWriteMutex.withLock {
+      val entities =
+        rowsMap.map { (key, payload) ->
+          SyncedSnapshotEntity(
+            rowKey = key,
+            kind = payload.kind,
+            rowId = payload.id,
+            pos = payload.pos,
+            dataJson = payload.dataJson,
+          )
+        }
+      dao.replaceSyncedSnapshot(entities)
+      lastSyncedSnapMap = rowsMap
+    }
+  }
 
-    for ((key, nowRow) in cachedMap) {
-      val oldRow = snapMap[key]
-      if (oldRow == null || oldRow.dataJson != nowRow.dataJson) {
-        changes.add(
-          PendingChange(
-            kind = nowRow.kind,
-            id = nowRow.rowId,
-            pos = nowRow.pos,
-            dataJson = nowRow.dataJson,
-          )
-        )
-      } else if (oldRow.pos != nowRow.pos) {
-        changes.add(
-          PendingChange(
-            kind = nowRow.kind,
-            id = nowRow.rowId,
-            pos = nowRow.pos,
-            dataJson = null,
-          )
-        )
+  private suspend fun flushAdminChangesLocked(
+    prevState: CourseState,
+    revBeforeFlush: Long,
+  ): Boolean {
+    val cachedEntities = dao.getAllCachedRows()
+    val snapEntities = dao.getSyncedSnapshot()
+    val cachedRowsMap =
+      cachedEntities.associate {
+        it.rowKey to RowPayload(it.kind, it.rowId, it.pos, it.dataJson)
       }
+    val snapRowsMap =
+      snapEntities.associate {
+        it.rowKey to RowPayload(it.kind, it.rowId, it.pos, it.dataJson)
+      }
+
+    val hasLocalDiff =
+      cachedRowsMap.size != snapRowsMap.size ||
+        cachedRowsMap.any { (k, v) -> snapRowsMap[k] != v }
+    if (!hasLocalDiff) return false
+
+    val serverLoaded = api.load(currentToken)
+    val serverMap = serverLoaded.rows.associateBy { "${it.kind}|${it.id}" }
+    val mergeResult = ThreeWaySyncMerger.merge(snapRowsMap, cachedRowsMap, serverMap)
+
+    if (mergeResult.changesToPush.isNotEmpty() || mergeResult.deletesToPush.isNotEmpty()) {
+      api.saveDiff(currentToken, mergeResult.changesToPush, mergeResult.deletesToPush)
     }
 
-    for ((key, oldRow) in snapMap) {
-      if (!cachedMap.containsKey(key)) {
-        deletes.add(PendingDelete(kind = oldRow.kind, id = oldRow.rowId))
-      }
+    if (adminStateRevision.get() != revBeforeFlush) {
+      persistSyncedSnapshotOnly(mergeResult.mergedRows)
+      refreshPendingCount()
+      _syncStatus.value = _syncStatus.value.copy(isSyncing = false)
+      scheduleAdminSync()
+      return true
     }
 
-    if (changes.isEmpty() && deletes.isEmpty()) return
-    api.saveDiff(currentToken, changes, deletes)
-    val newSnap =
-      cachedMap.values.map {
-        SyncedSnapshotEntity(
-          rowKey = it.rowKey,
-          kind = it.kind,
-          rowId = it.rowId,
-          pos = it.pos,
-          dataJson = it.dataJson,
+    sessionStore.saveAuth(currentToken, serverLoaded.role, serverLoaded.uid)
+    val mergedState =
+      withContext(Dispatchers.Default) {
+        ensureDefaultSemesterIfAdmin(
+          api.parseStateFromRows(
+            mergeResult.mergedRows.values.toList(),
+            serverLoaded.role,
+            serverLoaded.uid,
+          )
         )
       }
-    dao.replaceSyncedSnapshot(newSnap)
+    persistFullCacheAndSnapshot(mergedState)
+    _state.value = mergedState
+    _syncStatus.value =
+      _syncStatus.value.copy(
+        isSyncing = false,
+        pendingCount = 0,
+        lastSyncMs = System.currentTimeMillis(),
+        syncError = null,
+      )
+    if (mergeResult.conflictCount > 0) {
+      _toastMessage.tryEmit(
+        "Sinkronisasi: ${mergeResult.conflictCount} bentrok data digabung otomatis"
+      )
+    } else if (mergeResult.remoteMergedCount > 0) {
+      _toastMessage.tryEmit(
+        "Sinkronisasi: ${mergeResult.remoteMergedCount} pembaruan perangkat lain digabung"
+      )
+    }
+    if (mergedState.role == "admin") {
+      checkAndNotifyAdminUpdates(prevState, mergedState)
+    } else if (mergedState.role == "siswa") {
+      checkAndNotifyStudentUpdates(prevState, mergedState)
+    }
+    return true
   }
 
   private suspend fun flushStudentActionsLocked() {
@@ -542,6 +762,101 @@ class CourseRepository(context: Context) {
     waActions.forEach { dao.deleteStudentAction(it.id) }
   }
 
+  private fun decodeSeededIds(encoded: String): Pair<Boolean, MutableSet<String>> {
+    if (encoded.isBlank()) return false to mutableSetOf()
+    val tokens = encoded.split('|').filter { it.isNotBlank() }
+    val initialized = tokens.any { it == INIT_SEED_MARKER }
+    val ids = tokens.filterNot { it == INIT_SEED_MARKER }.toMutableSet()
+    return (initialized || ids.isNotEmpty()) to ids
+  }
+
+  private fun encodeSeededIds(ids: Set<String>): String =
+    if (ids.isEmpty()) "$INIT_SEED_MARKER|"
+    else "$INIT_SEED_MARKER|" + ids.joinToString("|")
+
+  private suspend fun seedAdminConfirmationsOnLogin(state: CourseState) {
+    val waitingIds = state.kf.filter { it.st == "menunggu" }.map { it.id }.toSet()
+    sessionStore.setNotifiedAdminKfIds(encodeSeededIds(waitingIds))
+  }
+
+  private suspend fun seedStudentModulesOnLogin(state: CourseState) {
+    val student = CourseHelpers.findSiswa(state, state.me)
+    val activeClass =
+      student?.let { CourseHelpers.findKelas(state, it.kelas) }?.takeIf { it.aktif != false }
+    val modIds =
+      if (activeClass != null) CourseHelpers.modulesOf(state, activeClass.id).map { it.id }.toSet()
+      else emptySet()
+    sessionStore.setNotifiedModuleIds(encodeSeededIds(modIds))
+  }
+
+  private suspend fun checkAndNotifyAdminUpdates(prevState: CourseState, freshState: CourseState) {
+    if (!freshState.auth || freshState.role != "admin") return
+    CourseNotifier.ensureChannel(appContext)
+    val meta = sessionStore.getSession()
+
+    val (kfInit, knownWaitingIds) = decodeSeededIds(meta.notifiedAdminKfIds)
+    if (!kfInit && prevState.auth) {
+      knownWaitingIds.addAll(prevState.kf.filter { it.st == "menunggu" }.map { it.id })
+    }
+    var kfChanged = !kfInit
+    val waitingNow = freshState.kf.filter { it.st == "menunggu" && it.sem == freshState.cur }
+    for (kf in waitingNow) {
+      if (kf.id !in knownWaitingIds) {
+        if (kfInit || prevState.auth) {
+          val studentName =
+            CourseHelpers.findSiswa(freshState, kf.siswa)?.nama
+              ?: kf.pengirim.ifBlank { "Siswa" }
+          CourseNotifier.notifyAdmin(
+            appContext,
+            3000 + (kf.id.hashCode() and 0x0FFF),
+            "Konfirmasi Transfer Baru",
+            "$studentName mengirim bukti transfer ${CourseHelpers.rp(kf.jumlah)}. Ketuk untuk verifikasi.",
+          )
+        }
+        knownWaitingIds.add(kf.id)
+        kfChanged = true
+      }
+    }
+    if (kfChanged) {
+      sessionStore.setNotifiedAdminKfIds(encodeSeededIds(knownWaitingIds))
+    }
+
+    val today = CourseHelpers.todayIso()
+    if (meta.lastNotifiedDate != today) {
+      val instructorFilter = _activeInstructor.value.trim()
+      val todayDay = CourseHelpers.todayDayName()
+      val scheduledToday =
+        freshState.j.filter { j ->
+          j.tgl == today &&
+            j.st != "batal" &&
+            CourseHelpers.findKelas(freshState, j.k)?.let { k ->
+              k.aktif != false && CourseHelpers.classHasInstructor(k, instructorFilter)
+            } == true
+        }
+      val classLabels =
+        if (scheduledToday.isNotEmpty()) {
+          scheduledToday
+            .mapNotNull { j -> CourseHelpers.findKelas(freshState, j.k)?.let { "${it.nama} (${j.jam})" } }
+            .distinct()
+        } else {
+          freshState.k
+            .filter { k ->
+              k.aktif != false &&
+                k.hari.equals(todayDay, ignoreCase = true) &&
+                CourseHelpers.classHasInstructor(k, instructorFilter)
+            }
+            .map { "${it.nama} (${it.jam})" }
+        }
+      if (classLabels.isNotEmpty()) {
+        val summary =
+          if (classLabels.size <= 2) classLabels.joinToString(" • ")
+          else "${classLabels.take(2).joinToString(" • ")} (+${classLabels.size - 2} lainnya)"
+        CourseNotifier.notifyAdmin(appContext, 1002, "Jadwal Mengajar Hari Ini", summary)
+        sessionStore.setLastNotifiedDate(today)
+      }
+    }
+  }
+
   private suspend fun checkAndNotifyStudentUpdates(prevState: CourseState, freshState: CourseState) {
     if (!freshState.auth || freshState.role != "siswa" || freshState.me.isBlank()) return
     CourseNotifier.ensureChannel(appContext)
@@ -584,6 +899,40 @@ class CourseRepository(context: Context) {
     }
 
     val student = CourseHelpers.findSiswa(freshState, freshState.me)
+    val activeClass =
+      student?.let { CourseHelpers.findKelas(freshState, it.kelas) }?.takeIf { it.aktif != false }
+    if (activeClass != null) {
+      val (modInit, knownModIds) = decodeSeededIds(meta.notifiedModuleIds)
+      if (!modInit && prevState.auth) {
+        knownModIds.addAll(CourseHelpers.modulesOf(prevState, activeClass.id).map { it.id })
+      }
+      var modChanged = !modInit
+      for (mod in CourseHelpers.modulesOf(freshState, activeClass.id)) {
+        if (mod.id !in knownModIds) {
+          if (modInit || prevState.auth) {
+            val tipeLabel =
+              when (mod.tipe) {
+                "video" -> "Video"
+                "pdf" -> "PDF"
+                "link" -> "Tautan"
+                else -> "Materi"
+              }
+            CourseNotifier.notifyStudent(
+              appContext,
+              4000 + (mod.id.hashCode() and 0x0FFF),
+              "Materi Baru: ${activeClass.nama}",
+              "$tipeLabel baru tersedia: ${mod.judul}",
+            )
+          }
+          knownModIds.add(mod.id)
+          modChanged = true
+        }
+      }
+      if (modChanged) {
+        sessionStore.setNotifiedModuleIds(encodeSeededIds(knownModIds))
+      }
+    }
+
     val today = CourseHelpers.todayIso()
     if (student != null && student.kelas.isNotBlank() && meta.lastNotifiedDate != today) {
       val todayMeeting =
@@ -644,9 +993,16 @@ class CourseRepository(context: Context) {
       handleSessionExpired()
       Result.failure(SessionExpiredException())
     } catch (e: Exception) {
-      // Queue for offline sync!
-      val payload = JSONObject().apply { put("p_modul", moduleId) }.toString()
-      dao.enqueueStudentAction(PendingStudentActionEntity(actionType = "selesai", payloadJson = payload))
+      // Queue for offline sync without duplicating the same module ID!
+      val alreadyQueued =
+        dao.getPendingStudentActions().any { action ->
+          action.actionType == "selesai" &&
+            runCatching { JSONObject(action.payloadJson).optString("p_modul") == moduleId }.getOrDefault(false)
+        }
+      if (!alreadyQueued) {
+        val payload = JSONObject().apply { put("p_modul", moduleId) }.toString()
+        dao.enqueueStudentAction(PendingStudentActionEntity(actionType = "selesai", payloadJson = payload))
+      }
       refreshPendingCount()
       Result.success(Unit)
     }
@@ -717,6 +1073,31 @@ class CourseRepository(context: Context) {
     }
   }
 
+  suspend fun changeStudentPin(oldPin: String, newPin: String): Result<Unit> {
+    val current = _state.value
+    if (!current.auth || current.role != "siswa" || current.me.isBlank()) {
+      return Result.failure(IllegalStateException("Hanya siswa yang dapat mengganti PIN"))
+    }
+    return try {
+      val cleanNew = newPin.trim()
+      api.changeStudentPin(currentToken, oldPin.trim(), cleanNew)
+      val updated =
+        _state.value.let { st ->
+          st.copy(
+            s = st.s.map { if (it.id == st.me) it.copy(pin = cleanNew) else it }
+          )
+        }
+      _state.value = updated
+      persistFullCacheAndSnapshot(updated)
+      Result.success(Unit)
+    } catch (_: SessionExpiredException) {
+      handleSessionExpired()
+      Result.failure(SessionExpiredException())
+    } catch (e: Exception) {
+      Result.failure(e)
+    }
+  }
+
   // WhatsApp Notification (Fonnte) Operations
   fun updateWaConfigDraft(transform: (WaConfig) -> WaConfig) {
     val curCfg = _waState.value.config ?: return
@@ -751,19 +1132,37 @@ class CourseRepository(context: Context) {
       )
     val activeFonnteToken =
       _waState.value.config?.token?.trim().orEmpty().ifBlank { localFonnteToken }
+    val waCfg = _waState.value.config
+    val serverMayHaveToken = waCfg == null || waCfg.adaToken
 
-    if (activeFonnteToken.isNotBlank() && _syncStatus.value.isOnline) {
+    if (_syncStatus.value.isOnline && currentToken.isNotBlank() && (serverMayHaveToken || activeFonnteToken.isNotBlank())) {
       _waState.value = _waState.value.copy(isSendingWelcome = true)
       try {
-        api.sendFonnteDirect(activeFonnteToken, hp, message)
-        _toastMessage.tryEmit("Info akun & link aplikasi dikirim via WA ke $nama")
+        try {
+          api.sendWelcomeWa(currentToken, nama, hp, message)
+          _toastMessage.tryEmit("Info akun & link aplikasi dikirim via WA ke $nama")
+          scope.launch {
+            delay(6000L)
+            loadWa(silent = true)
+          }
+          return
+        } catch (e: com.example.data.remote.ApiException) {
+          if (e.code == 404 && activeFonnteToken.isNotBlank()) {
+            api.sendFonnteDirect(activeFonnteToken, hp, message)
+            _toastMessage.tryEmit("Info akun & link aplikasi dikirim via WA ke $nama")
+            return
+          }
+          throw e
+        }
+      } catch (_: SessionExpiredException) {
+        handleSessionExpired()
         return
       } catch (e: Exception) {
         _toastMessage.tryEmit("Gagal kirim otomatis (${e.message ?: "error"}), membuka WhatsApp…")
       } finally {
         _waState.value = _waState.value.copy(isSendingWelcome = false)
       }
-    } else if (activeFonnteToken.isBlank()) {
+    } else if (!serverMayHaveToken && activeFonnteToken.isBlank()) {
       _toastMessage.tryEmit("Membuka WhatsApp (isi Token Fonnte sekali di menu WA untuk kirim otomatis)")
     } else {
       _toastMessage.tryEmit("Sedang offline, membuka WhatsApp dengan pesan siap kirim")
@@ -772,11 +1171,16 @@ class CourseRepository(context: Context) {
   }
 
   fun cleanWaForDeletedClass(classId: String) {
-    val curCfg = _waState.value.config ?: return
-    if (!curCfg.ins.containsKey(classId)) return
-    val updatedCfg = curCfg.copy(ins = curCfg.ins - classId)
-    _waState.value = _waState.value.copy(config = updatedCfg)
-    scope.launch { saveWa(silent = true) }
+    scope.launch {
+      if (_waState.value.config == null && currentToken.isNotBlank()) {
+        loadWa(silent = true)
+      }
+      val curCfg = _waState.value.config ?: return@launch
+      if (!curCfg.ins.containsKey(classId)) return@launch
+      val updatedCfg = curCfg.copy(ins = curCfg.ins - classId)
+      _waState.value = _waState.value.copy(config = updatedCfg)
+      saveWa(silent = true)
+    }
   }
 
   suspend fun loadWa(silent: Boolean = false) {
@@ -798,10 +1202,26 @@ class CourseRepository(context: Context) {
       } else {
         val existingDraftToken = _waState.value.config?.token.orEmpty()
         val mergedCfg = data.cfg.copy(token = existingDraftToken)
+        val curWelcome = _waState.value.welcomeSettings
+        val syncedWelcome =
+          if (data.cfg.pDaftar != null) {
+            WelcomeWaSettings(
+              autoSendOnRegister = data.cfg.welcomeAuto ?: curWelcome.autoSendOnRegister,
+              appDownloadLink = data.cfg.appLink ?: curWelcome.appDownloadLink,
+              messageTemplate =
+                data.cfg.pDaftar.takeIf { it.isNotBlank() } ?: WelcomeWaSettings.DEFAULT_WELCOME_TEMPLATE,
+            )
+          } else {
+            curWelcome
+          }
+        if (data.cfg.pDaftar != null) {
+          sessionStore.setWelcomeWaSettings(syncedWelcome)
+        }
         _waState.value =
           _waState.value.copy(
             config = mergedCfg,
             log = data.log,
+            welcomeSettings = syncedWelcome,
             isLoading = false,
             isPendingSync = false,
             error = null,
@@ -833,13 +1253,20 @@ class CourseRepository(context: Context) {
   suspend fun saveWa(silent: Boolean = false): Boolean {
     val rawCfg = _waState.value.config ?: return false
     if (currentToken.isBlank()) return false
-    sessionStore.setWelcomeWaSettings(_waState.value.welcomeSettings)
+    val welcome = _waState.value.welcomeSettings
+    sessionStore.setWelcomeWaSettings(welcome)
     val typedToken = rawCfg.token.trim()
     if (typedToken.isNotEmpty()) {
       localFonnteToken = typedToken
       sessionStore.setFonnteLocalToken(typedToken)
     }
-    val cfg = rawCfg.copy(ins = rawCfg.ins.mapValues { (_, v) -> CourseHelpers.cleanWaPhoneCsv(v) })
+    val cfg =
+      rawCfg.copy(
+        ins = rawCfg.ins.mapValues { (_, v) -> CourseHelpers.cleanWaPhoneCsv(v) },
+        welcomeAuto = welcome.autoSendOnRegister,
+        appLink = welcome.appDownloadLink.trim(),
+        pDaftar = welcome.messageTemplate.ifBlank { WelcomeWaSettings.DEFAULT_WELCOME_TEMPLATE },
+      )
     _waState.value =
       _waState.value.copy(
         isSaving = true,
@@ -958,7 +1385,7 @@ class CourseRepository(context: Context) {
     try {
       syncMutex.withLock {
         if (currentToken.isNotBlank() && _state.value.auth && _state.value.role == "admin") {
-          runCatching { flushAdminChangesLocked() }
+          runCatching { flushAdminChangesLocked(_state.value, adminStateRevision.get()) }
         }
       }
       if (!saveWa(silent = true)) return
@@ -987,7 +1414,7 @@ class CourseRepository(context: Context) {
     try {
       syncMutex.withLock {
         if (currentToken.isNotBlank() && _state.value.auth && _state.value.role == "admin") {
-          runCatching { flushAdminChangesLocked() }
+          runCatching { flushAdminChangesLocked(_state.value, adminStateRevision.get()) }
         }
       }
       if (!saveWa(silent = true)) return

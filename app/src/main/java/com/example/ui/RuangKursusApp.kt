@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.ReceiptLong
@@ -79,6 +80,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -101,6 +103,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
@@ -114,7 +119,7 @@ import com.example.data.model.Rekening
 import com.example.data.model.Siswa
 import com.example.data.model.ThemeMode
 import com.example.data.repository.SyncStatus
-import com.example.ui.components.SyncStatusPill
+import com.example.ui.components.HeaderNotificationButton
 import com.example.ui.components.ThemeTogglePill
 import com.example.ui.screens.AdminAbsensiScreen
 import com.example.ui.screens.AdminBayarScreen
@@ -131,6 +136,7 @@ import com.example.ui.screens.StudentBelajarScreen
 import com.example.ui.screens.StudentJadwalScreen
 import com.example.ui.screens.StudentTagihanScreen
 import com.example.ui.sheets.AutoScheduleSheet
+import com.example.ui.sheets.ChangeStudentPinSheet
 import com.example.ui.sheets.EditJadwalSheet
 import com.example.ui.sheets.EditKelasSheet
 import com.example.ui.sheets.EditModulSheet
@@ -140,14 +146,18 @@ import com.example.ui.sheets.EditSiswaSheet
 import com.example.ui.sheets.LaptopSettingsSheet
 import com.example.ui.sheets.ManageClassSheet
 import com.example.ui.sheets.ModuleViewerDialog
+import com.example.ui.sheets.NotificationAction
+import com.example.ui.sheets.NotificationCenterSheet
 import com.example.ui.sheets.ReviewConfirmationSheet
 import com.example.ui.sheets.SemesterSettingsSheet
 import com.example.ui.sheets.StudentConfirmTransferSheet
 import com.example.ui.sheets.StudentHistorySheet
+import com.example.ui.sheets.buildAppNotifications
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.theme.RuangKursusTheme
 import com.example.util.CourseHelpers
 import com.example.util.CourseNotifier
+import com.example.util.PdfReceiptGenerator
 
 private sealed interface ActiveModal {
   data class EditSiswa(val siswa: Siswa?) : ActiveModal
@@ -163,18 +173,39 @@ private sealed interface ActiveModal {
   data class EditRekening(val rekening: Rekening?) : ActiveModal
   data class ReviewConfirmation(val kf: Konfirmasi) : ActiveModal
   data object StudentConfirmTransfer : ActiveModal
+  data object ChangeStudentPin : ActiveModal
   data object SemesterSettings : ActiveModal
   data object SettingsMenu : ActiveModal
+  data object NotificationCenter : ActiveModal
 }
 
 @Composable
 fun RuangKursusApp(viewModel: RuangKursusViewModel = viewModel()) {
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   val courseState by viewModel.courseState.collectAsStateWithLifecycle()
   val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
   val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
   val isBootstrapping by viewModel.isBootstrapping.collectAsStateWithLifecycle()
   val loginUiState by viewModel.loginUiState.collectAsStateWithLifecycle()
+
+  DisposableEffect(lifecycleOwner, viewModel) {
+    val observer = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_START -> viewModel.setForegroundActive(true)
+        Lifecycle.Event.ON_STOP -> viewModel.setForegroundActive(false)
+        else -> Unit
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+      viewModel.setForegroundActive(true)
+    }
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+      viewModel.setForegroundActive(false)
+    }
+  }
 
   val systemDark = isSystemInDarkTheme()
   val isDark =
@@ -326,6 +357,7 @@ private fun AuthenticatedShell(
   val activeInstructor by viewModel.activeInstructor.collectAsStateWithLifecycle()
   val waState by viewModel.waState.collectAsStateWithLifecycle()
   val waTestPhone by viewModel.waTestPhone.collectAsStateWithLifecycle()
+  val seenNotificationIds by viewModel.seenNotificationIds.collectAsStateWithLifecycle()
 
   var activeModal by remember { mutableStateOf<ActiveModal?>(null) }
 
@@ -342,11 +374,10 @@ private fun AuthenticatedShell(
   val isAdmin = courseState.role == "admin"
   val notificationPermLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-  var requestedNotificationPerm by remember(courseState.me) { mutableStateOf(false) }
-  LaunchedEffect(courseState.auth, isAdmin, courseState.me) {
+  var requestedNotificationPerm by remember(courseState.role, courseState.me) { mutableStateOf(false) }
+  LaunchedEffect(courseState.auth, courseState.role, courseState.me) {
     if (
       courseState.auth &&
-        !isAdmin &&
         !requestedNotificationPerm &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         !CourseNotifier.hasNotificationPermission(context)
@@ -360,12 +391,24 @@ private fun AuthenticatedShell(
     remember(courseState.kf, courseState.cur) {
       courseState.kf.count { it.st == "menunggu" && it.sem == courseState.cur }
     }
+  val appNotifications =
+    remember(courseState, activeInstructor) {
+      buildAppNotifications(courseState, activeInstructor)
+    }
+  val unreadNotifCount =
+    remember(appNotifications, seenNotificationIds) {
+      appNotifications.count { it.id !in seenNotificationIds }
+    }
 
   val openModuleSafely: (Modul) -> Unit = { modul ->
     if (!isAdmin && !CourseHelpers.isModuleUnlocked(courseState, courseState.me, modul)) {
       val list = CourseHelpers.modulesOf(courseState, modul.k)
       val idx = list.indexOfFirst { it.id == modul.id }
-      viewModel.showToast("Selesaikan modul $idx terlebih dahulu")
+      val prevTitle = list.getOrNull(idx - 1)?.judul
+      viewModel.showToast(
+        if (!prevTitle.isNullOrBlank()) "Selesaikan modul $idx ($prevTitle) terlebih dahulu"
+        else "Selesaikan modul $idx terlebih dahulu"
+      )
     } else {
       activeModal = ActiveModal.ViewModul(modul)
     }
@@ -383,10 +426,11 @@ private fun AuthenticatedShell(
           isAdmin = isAdmin,
           isDark = isDark,
           useWideActions = useRail,
-          syncStatus = syncStatus,
-          onSyncClick = viewModel::syncNow,
+          unreadNotifCount = unreadNotifCount,
+          onOpenNotifications = { activeModal = ActiveModal.NotificationCenter },
           onToggleTheme = { viewModel.toggleTheme(isDark) },
           onOpenSettings = { activeModal = ActiveModal.SettingsMenu },
+          onOpenChangePin = { activeModal = ActiveModal.ChangeStudentPin },
           onLogout = viewModel::logout,
         )
       },
@@ -640,6 +684,21 @@ private fun AuthenticatedShell(
                         onOpenConfirmTransfer = {
                           activeModal = ActiveModal.StudentConfirmTransfer
                         },
+                        onExportPdf = {
+                          val student = CourseHelpers.findSiswa(courseState, courseState.me)
+                          if (student != null) {
+                            runCatching {
+                              val file = PdfReceiptGenerator.generatePaymentReceipt(context, courseState, student)
+                              val shared = CourseNotifier.sharePdf(context, file, "Kwitansi Pembayaran - ${student.nama}")
+                              if (!shared) viewModel.showToast("Tidak ada aplikasi untuk membagikan/membuka PDF")
+                            }.onFailure {
+                              viewModel.showToast("Gagal membuat kwitansi PDF")
+                            }
+                          }
+                        },
+                        onOpenChangePin = {
+                          activeModal = ActiveModal.ChangeStudentPin
+                        },
                       )
                   }
                 }
@@ -744,6 +803,8 @@ private fun AuthenticatedShell(
           }
         },
         onOpenNext = { next -> activeModal = ActiveModal.ViewModul(next) },
+        onShowToast = viewModel::showToast,
+        onCopyText = onCopyText,
       )
 
     is ActiveModal.EditJadwal ->
@@ -803,6 +864,7 @@ private fun AuthenticatedShell(
         onEditPayment = { p ->
           activeModal = ActiveModal.EditPembayaran(p, null)
         },
+        onError = viewModel::showToast,
       )
 
     is ActiveModal.EditRekening ->
@@ -843,6 +905,13 @@ private fun AuthenticatedShell(
         onError = viewModel::showToast,
       )
 
+    is ActiveModal.ChangeStudentPin ->
+      ChangeStudentPinSheet(
+        studentName = CourseHelpers.findSiswa(courseState, courseState.me)?.nama.orEmpty(),
+        onDismiss = { activeModal = null },
+        onSubmit = viewModel::changeStudentPin,
+      )
+
     is ActiveModal.SemesterSettings ->
       SemesterSettingsSheet(
         state = courseState,
@@ -859,6 +928,51 @@ private fun AuthenticatedShell(
         onOpenWaNotif = { viewModel.openWaNotif() },
       )
 
+    is ActiveModal.NotificationCenter ->
+      NotificationCenterSheet(
+        notifications = appNotifications,
+        seenIds = seenNotificationIds,
+        syncStatus = syncStatus,
+        hasNotificationPermission = CourseNotifier.hasNotificationPermission(context),
+        onSyncNow = viewModel::syncNow,
+        onRequestNotifPermission = {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+          }
+        },
+        onMarkAllRead = {
+          viewModel.markAllNotificationsRead(appNotifications.map { it.id })
+        },
+        onClickNotification = { item ->
+          viewModel.markNotificationRead(item.id)
+          when (val act = item.action) {
+            is NotificationAction.ReviewConfirmation -> {
+              activeModal = ActiveModal.ReviewConfirmation(act.kf)
+            }
+            is NotificationAction.OpenAttendance -> {
+              activeModal = null
+              viewModel.openAttendance(act.classId)
+            }
+            is NotificationAction.OpenAdminBayar -> {
+              activeModal = null
+              viewModel.navigateAdminTab(AdminTab.BAYAR)
+            }
+            is NotificationAction.OpenStudentJadwal -> {
+              activeModal = null
+              viewModel.selectStudentTab(StudentTab.JADWAL)
+            }
+            is NotificationAction.OpenStudentModule -> {
+              openModuleSafely(act.modul)
+            }
+            is NotificationAction.OpenStudentTagihan -> {
+              activeModal = null
+              viewModel.selectStudentTab(StudentTab.TAGIHAN)
+            }
+          }
+        },
+        onDismiss = { activeModal = null },
+      )
+
     null -> Unit
   }
 }
@@ -868,10 +982,11 @@ private fun RuangKursusTopBar(
   isAdmin: Boolean,
   isDark: Boolean,
   useWideActions: Boolean,
-  syncStatus: SyncStatus,
-  onSyncClick: () -> Unit,
+  unreadNotifCount: Int,
+  onOpenNotifications: () -> Unit,
   onToggleTheme: () -> Unit,
   onOpenSettings: () -> Unit,
+  onOpenChangePin: () -> Unit,
   onLogout: () -> Unit,
 ) {
   val ext = LocalExtendedColors.current
@@ -883,12 +998,12 @@ private fun RuangKursusTopBar(
           .statusBarsPadding()
           .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       Image(
         painter = painterResource(R.drawable.logo_ruang_kursus),
         contentDescription = "Logo Ruang Kursus",
-        modifier = Modifier.size(28.dp),
+        modifier = Modifier.size(30.dp),
         contentScale = ContentScale.Fit,
       )
       Text(
@@ -901,10 +1016,14 @@ private fun RuangKursusTopBar(
         modifier = Modifier.weight(1f),
       )
 
+      HeaderNotificationButton(
+        unreadCount = unreadNotifCount,
+        onClick = onOpenNotifications,
+      )
       if (isAdmin) {
         IconButton(
           onClick = onOpenSettings,
-          modifier = Modifier.size(44.dp).testTag("topbar_settings_button"),
+          modifier = Modifier.size(48.dp).testTag("topbar_settings_button"),
         ) {
           Icon(
             Icons.Filled.Settings,
@@ -913,13 +1032,12 @@ private fun RuangKursusTopBar(
           )
         }
       } else {
-        SyncStatusPill(status = syncStatus, onSyncClick = onSyncClick)
         if (useWideActions) {
           ThemeTogglePill(isDark = isDark, onToggle = onToggleTheme)
         } else {
           IconButton(
             onClick = onToggleTheme,
-            modifier = Modifier.size(44.dp).testTag("theme_toggle_icon_button"),
+            modifier = Modifier.size(48.dp).testTag("theme_toggle_icon_button"),
           ) {
             Icon(
               imageVector = if (isDark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
@@ -929,8 +1047,18 @@ private fun RuangKursusTopBar(
           }
         }
         IconButton(
+          onClick = onOpenChangePin,
+          modifier = Modifier.size(48.dp).testTag("topbar_change_pin_button"),
+        ) {
+          Icon(
+            Icons.Filled.Key,
+            contentDescription = "Ganti PIN",
+            tint = ext.heroAccent,
+          )
+        }
+        IconButton(
           onClick = onLogout,
-          modifier = Modifier.size(44.dp).testTag("topbar_logout_button"),
+          modifier = Modifier.size(48.dp).testTag("topbar_logout_button"),
         ) {
           Icon(
             Icons.AutoMirrored.Filled.Logout,

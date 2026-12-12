@@ -25,17 +25,26 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,17 +73,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -109,11 +124,69 @@ fun PremiumCard(
     modifier = cardModifier,
     shape = shape,
     color = containerColor,
-    border = BorderStroke(1.dp, borderColor),
+    border = BorderStroke(1.dp, borderColor.copy(alpha = if (ext.isDark) 0.92f else 0.85f)),
     tonalElevation = if (ext.isDark) 2.dp else 0.dp,
-    shadowElevation = if (ext.isDark) 0.dp else 2.dp,
+    shadowElevation = if (ext.isDark) 0.dp else 1.5.dp,
   ) {
     Column(modifier = Modifier.padding(contentPadding), content = content)
+  }
+}
+
+@Composable
+fun ScreenHeader(
+  eyebrow: String,
+  title: String,
+  subtitle: String? = null,
+  modifier: Modifier = Modifier,
+  trailing: (@Composable () -> Unit)? = null,
+) {
+  val ext = LocalExtendedColors.current
+  Row(
+    modifier = modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.Bottom,
+  ) {
+    Column(modifier = Modifier.weight(1f)) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+      ) {
+        Box(
+          modifier =
+            Modifier.width(18.dp)
+              .height(2.5.dp)
+              .clip(RoundedCornerShape(99.dp))
+              .background(Brush.horizontalGradient(listOf(Color(0xFFF3DA8E), ext.goldAccent)))
+        )
+        Text(
+          text = eyebrow.uppercase(),
+          style = MaterialTheme.typography.labelSmall,
+          letterSpacing = 1.25.sp,
+          fontWeight = FontWeight.Bold,
+          color = ext.goldText,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Spacer(Modifier.height(4.dp))
+      Text(
+        text = title,
+        style = MaterialTheme.typography.headlineLarge,
+        color = MaterialTheme.colorScheme.onSurface,
+      )
+      if (!subtitle.isNullOrBlank()) {
+        Spacer(Modifier.height(2.dp))
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+    if (trailing != null) {
+      Spacer(Modifier.width(12.dp))
+      trailing()
+    }
   }
 }
 
@@ -140,20 +213,33 @@ fun HeroCard(
         .border(
           1.dp,
           Brush.linearGradient(
-            listOf(ext.heroAccent.copy(alpha = 0.58f), ext.heroAccent.copy(alpha = 0.16f))
+            listOf(ext.heroAccent.copy(alpha = 0.62f), ext.heroAccent.copy(alpha = 0.16f))
           ),
           shape,
         )
   ) {
     Canvas(modifier = Modifier.matchParentSize()) {
+      val topRight = Offset(size.width * 0.92f, size.height * 0.12f)
       drawCircle(
         brush = Brush.radialGradient(
-          colors = listOf(ext.heroAccent.copy(alpha = 0.16f), Color.Transparent),
-          center = Offset(size.width * 0.92f, size.height * 0.12f),
-          radius = size.minDimension * 0.9f,
+          colors = listOf(ext.heroAccent.copy(alpha = 0.17f), Color.Transparent),
+          center = topRight,
+          radius = size.minDimension * 0.92f,
         ),
-        center = Offset(size.width * 0.92f, size.height * 0.12f),
-        radius = size.minDimension * 0.9f,
+        center = topRight,
+        radius = size.minDimension * 0.92f,
+      )
+      drawCircle(
+        color = ext.heroAccent.copy(alpha = 0.10f),
+        center = topRight,
+        radius = size.minDimension * 0.42f,
+        style = Stroke(width = 1.dp.toPx()),
+      )
+      drawCircle(
+        color = ext.heroAccent.copy(alpha = 0.06f),
+        center = topRight,
+        radius = size.minDimension * 0.66f,
+        style = Stroke(width = 1.dp.toPx()),
       )
       drawCircle(
         brush = Brush.radialGradient(
@@ -278,16 +364,39 @@ fun StatTile(
   label: String,
   value: String,
   modifier: Modifier = Modifier,
+  icon: ImageVector? = null,
 ) {
   val ext = LocalExtendedColors.current
   PremiumCard(modifier = modifier, contentPadding = 14.dp) {
-    Box(
-      modifier =
-        Modifier.width(22.dp)
-          .height(2.5.dp)
-          .clip(RoundedCornerShape(99.dp))
-          .background(ext.goldAccent.copy(alpha = 0.75f))
-    )
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Box(
+        modifier =
+          Modifier.width(22.dp)
+            .height(2.5.dp)
+            .clip(RoundedCornerShape(99.dp))
+            .background(ext.goldAccent.copy(alpha = 0.80f))
+      )
+      if (icon != null) {
+        Box(
+          modifier =
+            Modifier.size(26.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .background(ext.goldSoft),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = ext.goldText,
+            modifier = Modifier.size(14.dp),
+          )
+        }
+      }
+    }
     Spacer(Modifier.height(8.dp))
     Text(
       text = label,
@@ -488,6 +597,73 @@ fun ThemeTogglePill(
 }
 
 @Composable
+fun HeaderNotificationButton(
+  unreadCount: Int,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  testTag: String = "topbar_notification_button",
+) {
+  val ext = LocalExtendedColors.current
+  val hasUnread = unreadCount > 0
+
+  Box(
+    modifier =
+      modifier
+        .testTag(testTag)
+        .size(48.dp)
+        .clip(CircleShape)
+        .clickable(
+          role = Role.Button,
+          onClickLabel = "Buka notifikasi",
+          onClick = onClick,
+        ),
+    contentAlignment = Alignment.Center,
+  ) {
+    Box(contentAlignment = Alignment.TopEnd) {
+      Surface(
+        modifier = Modifier.size(36.dp),
+        shape = CircleShape,
+        color = Color.White.copy(alpha = if (hasUnread) 0.14f else 0.08f),
+        border =
+          BorderStroke(
+            1.dp,
+            ext.heroAccent.copy(alpha = if (hasUnread) 0.65f else 0.30f),
+          ),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = if (hasUnread) Icons.Filled.Notifications else Icons.Outlined.Notifications,
+            contentDescription =
+              if (hasUnread) "$unreadCount notifikasi belum dibaca" else "Notifikasi",
+            tint = if (hasUnread) ext.heroAccent else Color.White.copy(alpha = 0.90f),
+            modifier = Modifier.size(19.dp),
+          )
+        }
+      }
+      if (hasUnread) {
+        Box(
+          modifier =
+            Modifier.offset(x = 3.dp, y = (-3).dp)
+              .defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
+              .clip(RoundedCornerShape(99.dp))
+              .background(Brush.linearGradient(listOf(Color(0xFFF6DF95), ext.goldAccent)))
+              .border(1.5.dp, ext.heroStart, RoundedCornerShape(99.dp))
+              .padding(horizontal = 4.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            text = if (unreadCount > 9) "9+" else unreadCount.toString(),
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, lineHeight = 11.sp),
+            fontWeight = FontWeight.ExtraBold,
+            color = Color(0xFF1B1407),
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
 fun SyncStatusPill(
   status: SyncStatus,
   onSyncClick: () -> Unit,
@@ -509,25 +685,29 @@ fun SyncStatusPill(
 
   val showText = status.isSyncing || !status.isOnline || status.pendingCount > 0
 
-  Surface(
+  Box(
     modifier =
       modifier
         .testTag("sync_status_pill")
-        .defaultMinSize(minWidth = 36.dp, minHeight = 36.dp)
+        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
         .clip(if (showText) RoundedCornerShape(99.dp) else CircleShape)
         .clickable(onClick = onSyncClick),
-    shape = if (showText) RoundedCornerShape(99.dp) else CircleShape,
-    color = Color.White.copy(alpha = 0.08f),
-    border = BorderStroke(1.dp, tint.copy(alpha = if (showText) 0.45f else 0.28f)),
+    contentAlignment = Alignment.Center,
   ) {
-    Row(
-      modifier = Modifier.padding(horizontal = if (showText) 10.dp else 9.dp, vertical = 7.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(5.dp),
+    Surface(
+      shape = if (showText) RoundedCornerShape(99.dp) else CircleShape,
+      color = Color.White.copy(alpha = 0.08f),
+      border = BorderStroke(1.dp, tint.copy(alpha = if (showText) 0.45f else 0.28f)),
     ) {
-      Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(16.dp))
-      if (showText) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = Color.White)
+      Row(
+        modifier = Modifier.padding(horizontal = if (showText) 10.dp else 9.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(16.dp))
+        if (showText) {
+          Text(label, style = MaterialTheme.typography.labelSmall, color = Color.White)
+        }
       }
     }
   }
@@ -572,6 +752,223 @@ fun SheetHeader(
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
+    }
+  }
+}
+
+@Composable
+fun PremiumSearchField(
+  value: String,
+  onValueChange: (String) -> Unit,
+  placeholder: String,
+  modifier: Modifier = Modifier,
+  testTag: String = "search_input",
+) {
+  val ext = LocalExtendedColors.current
+  var isFocused by remember { mutableStateOf(false) }
+  val focusRequester = remember { FocusRequester() }
+  val interactionSource = remember { MutableInteractionSource() }
+  val borderColor by
+    animateColorAsState(
+      targetValue = if (isFocused) ext.goldAccent else MaterialTheme.colorScheme.outline,
+      label = "search_border",
+    )
+
+  Surface(
+    modifier =
+      modifier
+        .height(48.dp)
+        .clickable(
+          interactionSource = interactionSource,
+          indication = null,
+          onClick = { focusRequester.requestFocus() },
+        ),
+    shape = PremiumFieldShape,
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(if (isFocused) 1.5.dp else 1.dp, borderColor),
+    tonalElevation = if (ext.isDark) 1.dp else 0.dp,
+    shadowElevation = if (ext.isDark) 0.dp else 1.dp,
+  ) {
+    Row(
+      modifier =
+        Modifier.fillMaxSize().padding(start = 12.dp, end = if (value.isNotEmpty()) 0.dp else 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Icon(
+        imageVector = Icons.Filled.Search,
+        contentDescription = null,
+        modifier = Modifier.size(18.dp),
+        tint =
+          if (isFocused || value.isNotEmpty()) ext.goldText
+          else MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+        BasicTextField(
+          value = value,
+          onValueChange = onValueChange,
+          singleLine = true,
+          maxLines = 1,
+          textStyle =
+            MaterialTheme.typography.bodyMedium.copy(
+              color = MaterialTheme.colorScheme.onSurface,
+            ),
+          cursorBrush = SolidColor(ext.goldAccent),
+          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+          modifier =
+            Modifier.fillMaxWidth()
+              .focusRequester(focusRequester)
+              .onFocusChanged { isFocused = it.isFocused }
+              .testTag(testTag),
+          decorationBox = { innerTextField ->
+            if (value.isEmpty()) {
+              Text(
+                text = placeholder,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                softWrap = false,
+              )
+            }
+            innerTextField()
+          },
+        )
+      }
+      if (value.isNotEmpty()) {
+        Box(
+          modifier =
+            Modifier.size(48.dp)
+              .clip(CircleShape)
+              .clickable(
+                role = Role.Button,
+                onClickLabel = "Bersihkan pencarian",
+                onClick = { onValueChange("") },
+              ),
+          contentAlignment = Alignment.Center,
+        ) {
+          Box(
+            modifier =
+              Modifier.size(20.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Close,
+              contentDescription = "Bersihkan pencarian",
+              modifier = Modifier.size(13.dp),
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+fun CompactFilterDropdown(
+  selectedKey: String,
+  options: List<Pair<String, String>>,
+  onSelect: (String) -> Unit,
+  modifier: Modifier = Modifier,
+  testTag: String = "compact_filter_dropdown",
+) {
+  val ext = LocalExtendedColors.current
+  var expanded by remember { mutableStateOf(false) }
+  val isFiltered = selectedKey.isNotBlank()
+  val selectedLabel = options.firstOrNull { it.first == selectedKey }?.second ?: "Semua"
+  val borderColor by
+    animateColorAsState(
+      targetValue =
+        when {
+          expanded -> ext.goldAccent
+          isFiltered -> ext.goldAccent.copy(alpha = 0.75f)
+          else -> MaterialTheme.colorScheme.outline
+        },
+      label = "filter_border",
+    )
+  val containerColor by
+    animateColorAsState(
+      targetValue =
+        if (isFiltered) ext.goldSoft.copy(alpha = if (ext.isDark) 0.22f else 0.35f)
+        else MaterialTheme.colorScheme.surface,
+      label = "filter_bg",
+    )
+
+  Box(modifier = modifier) {
+    Surface(
+      modifier =
+        Modifier.fillMaxWidth()
+          .height(48.dp)
+          .clip(PremiumFieldShape)
+          .clickable { expanded = true }
+          .testTag(testTag),
+      shape = PremiumFieldShape,
+      color = containerColor,
+      border = BorderStroke(if (expanded) 1.5.dp else 1.dp, borderColor),
+      tonalElevation = if (ext.isDark) 1.dp else 0.dp,
+      shadowElevation = if (ext.isDark) 0.dp else 1.dp,
+    ) {
+      Row(
+        modifier = Modifier.fillMaxSize().padding(start = 12.dp, end = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Text(
+          text = selectedLabel,
+          style =
+            MaterialTheme.typography.bodyMedium.copy(
+              fontWeight = if (isFiltered) FontWeight.SemiBold else FontWeight.Normal,
+            ),
+          color = if (isFiltered) ext.goldText else MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          softWrap = false,
+          modifier = Modifier.weight(1f),
+        )
+        Icon(
+          imageVector = Icons.Filled.KeyboardArrowDown,
+          contentDescription = "Buka pilihan",
+          modifier = Modifier.size(18.dp),
+          tint = if (isFiltered) ext.goldText else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+      options.forEach { (key, text) ->
+        val selected = key == selectedKey
+        DropdownMenuItem(
+          text = {
+            Text(
+              text = text,
+              style =
+                MaterialTheme.typography.bodyMedium.copy(
+                  fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                ),
+              color = if (selected) ext.goldText else MaterialTheme.colorScheme.onSurface,
+            )
+          },
+          trailingIcon =
+            if (selected) {
+              {
+                Icon(
+                  imageVector = Icons.Filled.Check,
+                  contentDescription = null,
+                  modifier = Modifier.size(16.dp),
+                  tint = ext.goldAccent,
+                )
+              }
+            } else {
+              null
+            },
+          onClick = {
+            expanded = false
+            onSelect(key)
+          },
+        )
+      }
     }
   }
 }
@@ -702,7 +1099,7 @@ fun TwoStepDeleteButton(
         armed = true
       }
     },
-    modifier = modifier.defaultMinSize(minHeight = 46.dp).testTag("delete_button"),
+    modifier = modifier.defaultMinSize(minHeight = 48.dp).testTag("delete_button"),
     colors = ButtonDefaults.buttonColors(containerColor = bg, contentColor = fg),
     shape = RoundedCornerShape(14.dp),
     border = BorderStroke(1.dp, ext.badFg.copy(alpha = if (armed) 0.8f else 0.25f)),
@@ -792,7 +1189,7 @@ fun GhostButton(
   OutlinedButton(
     onClick = onClick,
     enabled = enabled,
-    modifier = modifier.defaultMinSize(minHeight = 46.dp).testTag(testTag),
+    modifier = modifier.defaultMinSize(minHeight = 48.dp).testTag(testTag),
     shape = RoundedCornerShape(14.dp),
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     colors =

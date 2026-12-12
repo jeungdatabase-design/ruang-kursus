@@ -25,12 +25,14 @@ import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.EventAvailable
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CourseState
 import com.example.data.model.Kelas
+import com.example.data.model.Siswa
 import com.example.ui.components.AnimatedBar
 import com.example.ui.components.DatePickerField
 import com.example.ui.components.EmptyStateBox
@@ -54,6 +57,7 @@ import com.example.ui.components.GhostButton
 import com.example.ui.components.InitialAvatar
 import com.example.ui.components.PremiumCard
 import com.example.ui.components.PrimaryButton
+import com.example.ui.components.ScreenHeader
 import com.example.ui.components.SelectDropdown
 import com.example.ui.components.StatusTag
 import com.example.ui.components.TagTone
@@ -79,27 +83,20 @@ fun AdminKelasScreen(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     item {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.Bottom,
-        ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text("Kelas", style = MaterialTheme.typography.headlineLarge)
-            Text(
-              "Jadwal, instruktur, kuota, dan biaya semester",
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ScreenHeader(
+          eyebrow = "Manajemen Akademik",
+          title = "Kelas",
+          subtitle = "Jadwal, instruktur, kuota, dan biaya semester",
+          trailing = {
+            GhostButton(
+              text = "Kembali",
+              onClick = onBack,
+              leadingIcon = Icons.AutoMirrored.Filled.ArrowBack,
+              testTag = "kelas_back_button",
             )
-          }
-          GhostButton(
-            text = "Kembali",
-            onClick = onBack,
-            leadingIcon = Icons.AutoMirrored.Filled.ArrowBack,
-            testTag = "kelas_back_button",
-          )
-        }
+          },
+        )
         PrimaryButton(
           text = "Buat kelas",
           onClick = onAddClass,
@@ -230,7 +227,7 @@ fun AdminAbsensiScreen(
   selectedDate: String,
   onSelectClass: (String) -> Unit,
   onSelectDate: (String) -> Unit,
-  onToggleAttendance: (String, Boolean) -> Unit,
+  onToggleAttendance: (String, Boolean, Boolean) -> Unit,
   onExportCsv: (String) -> Unit,
   onBack: () -> Unit,
 ) {
@@ -240,9 +237,13 @@ fun AdminAbsensiScreen(
   val effectiveClassId =
     selectedClassId.takeIf { id -> state.k.any { it.id == id } } ?: state.k.firstOrNull()?.id.orEmpty()
   val students = remember(state.s, effectiveClassId) { state.s.filter { it.kelas == effectiveClassId } }
+  val semAttendance =
+    remember(state.a, state.sem, state.cur, effectiveClassId) {
+      CourseHelpers.attendanceOf(state, effectiveClassId)
+    }
   val record =
-    remember(state.a, effectiveClassId, selectedDate) {
-      state.a.firstOrNull { it.d == selectedDate && it.k == effectiveClassId }
+    remember(semAttendance, selectedDate) {
+      semAttendance.firstOrNull { it.d == selectedDate }
     }
   val presentIds = record?.p.orEmpty()
   val presentCount = presentIds.count { id -> students.any { it.id == id } }
@@ -257,14 +258,15 @@ fun AdminAbsensiScreen(
     }
   val classOptions = remember(state.k) { state.k.map { it.id to it.nama } }
   var isRecapMode by rememberSaveable { mutableStateOf(false) }
+  var pendingOverrideStudent by remember { mutableStateOf<Siswa?>(null) }
 
   val recordedDates =
-    remember(state.a, effectiveClassId) {
-      state.a.filter { it.k == effectiveClassId }.map { it.d }.distinct().sorted()
+    remember(semAttendance) {
+      semAttendance.map { it.d }.distinct().sorted()
     }
   val recordsByDate =
-    remember(state.a, effectiveClassId) {
-      state.a.filter { it.k == effectiveClassId }.associateBy { it.d }
+    remember(semAttendance) {
+      semAttendance.associateBy { it.d }
     }
   val scheduledCount =
     remember(state.j, state.cur, effectiveClassId) {
@@ -277,27 +279,21 @@ fun AdminAbsensiScreen(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Bottom,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text("Absensi", style = MaterialTheme.typography.headlineLarge)
-          Text(
-            if (isRecapMode) "Rekap kehadiran semester (${recordedDates.size} pertemuan tercatat)"
-            else "$presentCount dari ${students.size} hadir",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+      ScreenHeader(
+        eyebrow = "Kehadiran Siswa",
+        title = "Absensi",
+        subtitle =
+          if (isRecapMode) "Rekap kehadiran semester (${recordedDates.size} pertemuan tercatat)"
+          else "$presentCount dari ${students.size} hadir",
+        trailing = {
+          GhostButton(
+            text = "Kembali",
+            onClick = onBack,
+            leadingIcon = Icons.AutoMirrored.Filled.ArrowBack,
+            testTag = "absen_back_button",
           )
-        }
-        GhostButton(
-          text = "Kembali",
-          onClick = onBack,
-          leadingIcon = Icons.AutoMirrored.Filled.ArrowBack,
-          testTag = "absen_back_button",
-        )
-      }
+        },
+      )
     }
 
     item {
@@ -384,7 +380,7 @@ fun AdminAbsensiScreen(
               )
               Spacer(Modifier.height(4.dp))
               Text(
-                "$doneCount dari ${students.size} siswa sudah mempelajari modul ini. Siswa yang belum belajar tidak bisa dihadirkan.",
+                "$doneCount dari ${students.size} siswa sudah mempelajari modul ini. Ketuk siswa yang belum belajar jika ingin melakukan override kehadiran oleh instruktur.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -412,7 +408,16 @@ fun AdminAbsensiScreen(
           val isPresent = presentIds.contains(student.id)
           val hasStudied =
             scheduledModule == null || CourseHelpers.isModuleDone(state, student.id, scheduledModule.id)
-          val isLocked = scheduledModule != null && !hasStudied && !isPresent
+          val needsOverrideConfirm = scheduledModule != null && !hasStudied && !isPresent
+          val isOverridePresent = isPresent && scheduledModule != null && !hasStudied
+
+          val handleToggle = { targetChecked: Boolean ->
+            if (targetChecked && needsOverrideConfirm) {
+              pendingOverrideStudent = student
+            } else {
+              onToggleAttendance(student.id, targetChecked, false)
+            }
+          }
 
           val bg by
             animateColorAsState(
@@ -428,9 +433,9 @@ fun AdminAbsensiScreen(
           Surface(
             modifier =
               Modifier.fillMaxWidth()
-                .alpha(if (isLocked) 0.6f else 1f)
+                .alpha(if (needsOverrideConfirm) 0.86f else 1f)
                 .clip(RoundedCornerShape(14.dp))
-                .clickable(enabled = !isLocked) { onToggleAttendance(student.id, !isPresent) }
+                .clickable { handleToggle(!isPresent) }
                 .testTag("absen_row_${student.id}"),
             shape = RoundedCornerShape(14.dp),
             color = bg,
@@ -443,9 +448,9 @@ fun AdminAbsensiScreen(
             ) {
               Checkbox(
                 checked = isPresent,
-                onCheckedChange = if (isLocked) null else { checked -> onToggleAttendance(student.id, checked) },
-                enabled = !isLocked,
+                onCheckedChange = { checked -> handleToggle(checked) },
                 colors = CheckboxDefaults.colors(checkedColor = ext.okFg),
+                modifier = Modifier.testTag("absen_checkbox_${student.id}"),
               )
               InitialAvatar(student.nama, size = 38.dp)
               Text(
@@ -457,8 +462,18 @@ fun AdminAbsensiScreen(
               )
               if (scheduledModule != null) {
                 StatusTag(
-                  text = if (hasStudied) "Sudah belajar" else "Belum belajar",
-                  tone = if (hasStudied) TagTone.OK else TagTone.WARN,
+                  text =
+                    when {
+                      isOverridePresent -> "Override hadir"
+                      hasStudied -> "Sudah belajar"
+                      else -> "Belum belajar"
+                    },
+                  tone =
+                    when {
+                      isOverridePresent -> TagTone.GOLD
+                      hasStudied -> TagTone.OK
+                      else -> TagTone.WARN
+                    },
                 )
               }
             }
@@ -574,5 +589,36 @@ fun AdminAbsensiScreen(
         }
       }
     }
+  }
+
+  pendingOverrideStudent?.let { target ->
+    AlertDialog(
+      onDismissRequest = { pendingOverrideStudent = null },
+      title = { Text("Override Kehadiran") },
+      text = {
+        Text(
+          "${target.nama} belum menandai modul \"${scheduledModule?.judul.orEmpty()}\" selesai. Tetap tandai hadir secara manual?"
+        )
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            onToggleAttendance(target.id, true, true)
+            pendingOverrideStudent = null
+          },
+          modifier = Modifier.testTag("confirm_override_absen_button"),
+        ) {
+          Text("Hadirkan (Override)")
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = { pendingOverrideStudent = null },
+          modifier = Modifier.testTag("cancel_override_absen_button"),
+        ) {
+          Text("Batal")
+        }
+      },
+    )
   }
 }

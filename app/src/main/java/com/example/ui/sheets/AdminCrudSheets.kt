@@ -104,7 +104,14 @@ fun EditSiswaSheet(
   var sendWelcomeWa by remember(editing, defaultSendWelcomeWa) {
     mutableStateOf(editing == null && defaultSendWelcomeWa)
   }
-  val classOptions = remember(state.k) { state.k.map { it.id to it.nama } }
+  val classOptions =
+    remember(state.k, state.s, editing) {
+      state.k.map { k ->
+        val used = CourseHelpers.usedClassSeats(state, k.id, editing?.id)
+        val suffix = if (k.kuota > 0) " ($used/${k.kuota})" else ""
+        k.id to "${k.nama}$suffix"
+      }
+    }
 
   ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
     Column(
@@ -148,6 +155,12 @@ fun EditSiswaSheet(
           onSelect = { kelas = it },
           modifier = Modifier.fillMaxWidth(),
           testTag = "siswa_kelas_picker",
+        )
+      } else {
+        Text(
+          "Belum ada kelas. Buat kelas di menu Kelola Kelas agar siswa mendapat jadwal dan tagihan.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
       Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -268,9 +281,26 @@ fun EditSiswaSheet(
               onError("Nama siswa wajib diisi")
               return@PrimaryButton
             }
+            if (hp.isNotBlank() && CourseHelpers.isDuplicateStudentPhone(state, hp, editing?.id)) {
+              onError("Nomor WhatsApp sudah terdaftar oleh siswa lain")
+              return@PrimaryButton
+            }
+            if (pin.isNotBlank() && pin.trim().length < 4) {
+              onError("PIN minimal 4 digit atau kosongkan untuk 4 digit terakhir HP")
+              return@PrimaryButton
+            }
             if (editing == null && sendWelcomeWa && !CourseHelpers.isValidPhoneDigits(hp)) {
               onError("Isi nomor WhatsApp siswa yang valid (min. 8 digit) atau matikan kirim WA")
               return@PrimaryButton
+            }
+            val selectedClass = CourseHelpers.findKelas(state, kelas)
+            val isChangingOrAddingClass = editing == null || editing.kelas != kelas
+            if (selectedClass != null && selectedClass.kuota > 0 && isChangingOrAddingClass) {
+              val used = CourseHelpers.usedClassSeats(state, selectedClass.id, editing?.id)
+              if (used >= selectedClass.kuota) {
+                onError("Kuota kelas ${selectedClass.nama} sudah penuh ($used/${selectedClass.kuota} kursi)")
+                return@PrimaryButton
+              }
             }
             onSave(
               editing?.id,
@@ -691,6 +721,7 @@ fun EditModulSheet(
   var link by remember(editing) { mutableStateOf(editing?.link.orEmpty()) }
   var fileData by remember(editing) { mutableStateOf(editing?.file.orEmpty()) }
   var fname by remember(editing) { mutableStateOf(editing?.fname.orEmpty()) }
+  var validationError by remember(editing) { mutableStateOf<CourseHelpers.ModuleValidationResult?>(null) }
 
   val pdfPicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -715,6 +746,9 @@ fun EditModulSheet(
           val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
           fileData = "data:application/pdf;base64,$b64"
           fname = displayName
+          if (validationError?.field == CourseHelpers.ModuleFieldError.PDF_FILE) {
+            validationError = null
+          }
         }
         .onFailure { onError("Gagal membaca file PDF") }
     }
@@ -770,7 +804,10 @@ fun EditModulSheet(
                   if (selected) Modifier.border(1.dp, ext.goldAccent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
                   else Modifier
                 )
-                .clickable { tipe = mt.key }
+                .clickable {
+                  tipe = mt.key
+                  validationError = null
+                }
                 .testTag("modul_type_${mt.key}"),
             contentAlignment = Alignment.Center,
           ) {
@@ -781,8 +818,16 @@ fun EditModulSheet(
 
       OutlinedTextField(
         value = judul,
-        onValueChange = { judul = it },
+        onValueChange = {
+          judul = it
+          if (validationError?.field == CourseHelpers.ModuleFieldError.JUDUL) validationError = null
+        },
         label = { Text("Judul modul") },
+        isError = validationError?.field == CourseHelpers.ModuleFieldError.JUDUL,
+        supportingText =
+          if (validationError?.field == CourseHelpers.ModuleFieldError.JUDUL) {
+            { Text(validationError!!.message) }
+          } else null,
         singleLine = true,
         shape = PremiumFieldShape,
         colors = premiumFieldColors(),
@@ -790,11 +835,12 @@ fun EditModulSheet(
       )
 
       if (tipe == "pdf") {
+        val pdfErr = validationError?.field == CourseHelpers.ModuleFieldError.PDF_FILE
         Surface(
           modifier = Modifier.fillMaxWidth(),
           shape = PremiumFieldShape,
-          color = ext.goldSoft,
-          border = BorderStroke(1.dp, ext.goldAccent.copy(alpha = 0.4f)),
+          color = if (pdfErr) ext.badBg else ext.goldSoft,
+          border = BorderStroke(1.dp, if (pdfErr) ext.badFg else ext.goldAccent.copy(alpha = 0.4f)),
         ) {
           Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
@@ -802,6 +848,13 @@ fun EditModulSheet(
               style = MaterialTheme.typography.bodySmall,
               fontWeight = FontWeight.SemiBold,
             )
+            if (pdfErr) {
+              Text(
+                validationError!!.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = ext.badFg,
+              )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
               GhostButton(
                 text = if (fileData.isNotBlank()) "Ganti PDF" else "Pilih PDF",
@@ -823,18 +876,29 @@ fun EditModulSheet(
       }
 
       if (tipe == "pdf" || tipe == "video" || tipe == "teks" || tipe == "html") {
+        val linkErr = validationError?.field == CourseHelpers.ModuleFieldError.LINK
         OutlinedTextField(
           value = link,
-          onValueChange = { link = it },
+          onValueChange = {
+            link = it
+            if (validationError?.field == CourseHelpers.ModuleFieldError.LINK ||
+              validationError?.field == CourseHelpers.ModuleFieldError.PDF_FILE ||
+              validationError?.field == CourseHelpers.ModuleFieldError.ISI
+            ) {
+              validationError = null
+            }
+          },
           label = {
             Text(
               when (tipe) {
-                "video" -> "Tautan video (YouTube / URL)"
-                "pdf" -> "Tautan PDF eksternal (opsional)"
-                else -> "Tautan pendukung (opsional)"
+                "video" -> "Tautan video (YouTube / Drive / Vimeo / MP4)"
+                "pdf" -> "Tautan PDF eksternal (opsional jika unggah file)"
+                else -> "Tautan pendukung (opsional jika isi teks diisi)"
               }
             )
           },
+          isError = linkErr,
+          supportingText = if (linkErr) { { Text(validationError!!.message) } } else null,
           singleLine = true,
           shape = PremiumFieldShape,
           colors = premiumFieldColors(),
@@ -842,19 +906,25 @@ fun EditModulSheet(
         )
       }
 
+      val isiErr = validationError?.field == CourseHelpers.ModuleFieldError.ISI
       OutlinedTextField(
         value = isi,
-        onValueChange = { isi = it },
+        onValueChange = {
+          isi = it
+          if (validationError?.field == CourseHelpers.ModuleFieldError.ISI) validationError = null
+        },
         label = {
           Text(
             when (tipe) {
               "html" -> "Kode HTML materi"
-              "pdf" -> "Ringkasan / catatan PDF"
-              "video" -> "Catatan video"
+              "pdf" -> "Ringkasan / catatan PDF (opsional)"
+              "video" -> "Catatan video (opsional)"
               else -> "Isi materi"
             }
           )
         },
+        isError = isiErr,
+        supportingText = if (isiErr) { { Text(validationError!!.message) } } else null,
         minLines = 4,
         maxLines = 8,
         shape = PremiumFieldShape,
@@ -876,11 +946,14 @@ fun EditModulSheet(
         PrimaryButton(
           text = "Simpan",
           onClick = {
-            if (judul.isBlank()) {
-              onError("Judul modul wajib diisi")
+            val cleanLink = link.trim()
+            val err = CourseHelpers.validateModuleInput(classId, tipe, judul, isi, cleanLink, fileData)
+            if (err != null) {
+              validationError = err
+              onError(err.message)
               return@PrimaryButton
             }
-            onSave(editing?.id, classId, tipe, judul.trim(), isi, link.trim(), fileData, fname)
+            onSave(editing?.id, classId, tipe, judul.trim(), isi.trim(), cleanLink, fileData, fname)
           },
           testTag = "save_modul_button",
         )
@@ -1014,6 +1087,10 @@ fun EditJadwalSheet(
         PrimaryButton(
           text = "Simpan",
           onClick = {
+            if (classId.isBlank()) {
+              onError("Buat kelas terlebih dahulu sebelum menambah pertemuan")
+              return@PrimaryButton
+            }
             if (tgl.isBlank()) {
               onError("Tanggal pertemuan wajib dipilih")
               return@PrimaryButton
@@ -1094,7 +1171,8 @@ fun AutoScheduleSheet(
         Spacer(Modifier.width(10.dp))
         PrimaryButton(
           text = "Buat jadwal",
-          onClick = { onGenerate(classId, count.toIntOrNull() ?: 16, ruang.trim()) },
+          enabled = classId.isNotBlank(),
+          onClick = { onGenerate(classId, count.toIntOrNull() ?: 0, ruang.trim()) },
           testTag = "submit_auto_jadwal_button",
         )
       }

@@ -20,13 +20,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.People
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -41,19 +41,19 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.CourseState
 import com.example.data.model.Siswa
 import com.example.ui.components.AnimatedBar
+import com.example.ui.components.CompactFilterDropdown
 import com.example.ui.components.EmptyStateBox
 import com.example.ui.components.GhostButton
 import com.example.ui.components.HeroCard
 import com.example.ui.components.InitialAvatar
 import com.example.ui.components.PremiumCard
-import com.example.ui.components.PremiumFieldShape
+import com.example.ui.components.PremiumSearchField
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.RevenueBarChart
-import com.example.ui.components.SelectDropdown
+import com.example.ui.components.ScreenHeader
 import com.example.ui.components.StatTile
 import com.example.ui.components.StatusTag
 import com.example.ui.components.TagTone
-import com.example.ui.components.premiumFieldColors
 import com.example.ui.theme.LocalExtendedColors
 import com.example.util.CourseHelpers
 import kotlin.math.min
@@ -70,20 +70,44 @@ fun AdminDashScreen(
   val ext = LocalExtendedColors.current
   val sem = remember(state.sem, state.cur) { CourseHelpers.activeSemester(state) }
   val semPc = remember(sem) { CourseHelpers.semesterPercent(sem) }
-  val targetTotal = remember(state.s, state.k) { state.s.sumOf { CourseHelpers.studentBill(state, it) } }
+  val visibleClasses =
+    remember(state.k, activeInstructor) {
+      state.k.filter { CourseHelpers.classHasInstructor(it, activeInstructor) }
+    }
+  val visibleClassIds = remember(visibleClasses) { visibleClasses.map { it.id }.toSet() }
+  val enrolledStudents =
+    remember(state.s, visibleClassIds) {
+      state.s.filter { it.kelas.isNotBlank() && it.kelas in visibleClassIds }
+    }
+  val targetTotal =
+    remember(enrolledStudents, state.k) {
+      enrolledStudents.sumOf { CourseHelpers.studentBill(state, it) }
+    }
   val collectedTotal =
-    remember(state.s, state.p, state.k, state.cur) {
-      state.s.sumOf { min(CourseHelpers.studentPaid(state, it), CourseHelpers.studentBill(state, it)) }
+    remember(enrolledStudents, state.p, state.k, state.cur) {
+      enrolledStudents.sumOf { min(CourseHelpers.studentPaid(state, it), CourseHelpers.studentBill(state, it)) }
     }
   val unpaidStudents =
-    remember(state.s, state.p, state.k, state.cur) {
-      state.s.filter { CourseHelpers.studentRemaining(state, it) > 0L && it.kelas.isNotBlank() }
+    remember(enrolledStudents, state.p, state.k, state.cur) {
+      enrolledStudents.filter { CourseHelpers.studentRemaining(state, it) > 0L }
+    }
+  val visibleModuleCount =
+    remember(state.m, visibleClassIds, activeInstructor) {
+      if (activeInstructor.isBlank()) state.m.size else state.m.count { it.k in visibleClassIds }
+    }
+  val semesterPayments =
+    remember(state.p, state.cur, state.s, visibleClassIds, activeInstructor) {
+      state.p.filter { pay ->
+        pay.sem == state.cur &&
+          (activeInstructor.isBlank() ||
+            CourseHelpers.findSiswa(state, pay.siswa)?.kelas in visibleClassIds)
+      }
     }
   val todayDay = remember { CourseHelpers.todayDayName() }
   val todayClasses =
-    remember(state.k, todayDay, activeInstructor) {
-      state.k
-        .filter { it.isAktif && it.hari == todayDay && CourseHelpers.classHasInstructor(it, activeInstructor) }
+    remember(visibleClasses, todayDay) {
+      visibleClasses
+        .filter { it.isAktif && it.hari == todayDay }
         .sortedBy { it.jam }
     }
 
@@ -93,27 +117,18 @@ fun AdminDashScreen(
     verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Bottom,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text("Selamat datang kembali", style = MaterialTheme.typography.headlineLarge)
-          Spacer(Modifier.height(2.dp))
-          Text(
-            CourseHelpers.fullTodayID(),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+      ScreenHeader(
+        eyebrow = "Beranda Eksekutif",
+        title = "Selamat datang kembali",
+        subtitle = CourseHelpers.fullTodayID(),
+        trailing = {
+          GhostButton(
+            text = "Atur semester",
+            onClick = onOpenSemesterSettings,
+            testTag = "dash_semester_button",
           )
-        }
-        Spacer(Modifier.width(10.dp))
-        GhostButton(
-          text = "Atur semester",
-          onClick = onOpenSemesterSettings,
-          testTag = "dash_semester_button",
-        )
-      }
+        },
+      )
     }
 
     item {
@@ -210,9 +225,24 @@ fun AdminDashScreen(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        StatTile("Siswa aktif", state.s.size.toString(), Modifier.weight(1f))
-        StatTile("Kelas", state.k.size.toString(), Modifier.weight(1f))
-        StatTile("Modul", state.m.size.toString(), Modifier.weight(1f))
+        StatTile(
+          label = "Siswa aktif",
+          value = enrolledStudents.size.toString(),
+          modifier = Modifier.weight(1f),
+          icon = Icons.Filled.People,
+        )
+        StatTile(
+          label = "Kelas",
+          value = visibleClasses.size.toString(),
+          modifier = Modifier.weight(1f),
+          icon = Icons.Filled.Computer,
+        )
+        StatTile(
+          label = "Modul",
+          value = visibleModuleCount.toString(),
+          modifier = Modifier.weight(1f),
+          icon = Icons.Filled.Book,
+        )
       }
     }
 
@@ -226,10 +256,10 @@ fun AdminDashScreen(
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text("Pemasukan 6 bulan", style = MaterialTheme.typography.titleMedium)
-              StatusTag("Total ${CourseHelpers.rp(state.p.sumOf { it.jumlah })}", TagTone.GOLD)
+              StatusTag("Total ${CourseHelpers.rp(semesterPayments.sumOf { it.jumlah })}", TagTone.GOLD)
             }
             Spacer(Modifier.height(10.dp))
-            RevenueBarChart(payments = state.p)
+            RevenueBarChart(payments = semesterPayments)
           }
           PremiumCard(modifier = Modifier.weight(1f)) {
             TodayClassesSection(state, todayClasses, activeInstructor, onOpenAttendance)
@@ -244,10 +274,10 @@ fun AdminDashScreen(
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text("Pemasukan 6 bulan", style = MaterialTheme.typography.titleMedium)
-              StatusTag("Total ${CourseHelpers.rp(state.p.sumOf { it.jumlah })}", TagTone.GOLD)
+              StatusTag("Total ${CourseHelpers.rp(semesterPayments.sumOf { it.jumlah })}", TagTone.GOLD)
             }
             Spacer(Modifier.height(10.dp))
-            RevenueBarChart(payments = state.p)
+            RevenueBarChart(payments = semesterPayments)
           }
           PremiumCard(modifier = Modifier.fillMaxWidth()) {
             TodayClassesSection(state, todayClasses, activeInstructor, onOpenAttendance)
@@ -385,10 +415,19 @@ fun AdminSiswaScreen(
   onEditStudent: (Siswa) -> Unit,
 ) {
   val sem = remember(state.sem, state.cur) { CourseHelpers.activeSemester(state) }
+  val trimmedQuery = remember(query) { query.trim().lowercase() }
   val filtered =
-    remember(state.s, query, classFilter) {
+    remember(state.s, state.k, trimmedQuery, classFilter) {
       state.s.filter { s ->
-        s.nama.contains(query, ignoreCase = true) && (classFilter.isBlank() || s.kelas == classFilter)
+        val matchesClass = classFilter.isBlank() || s.kelas == classFilter
+        if (!matchesClass) return@filter false
+        if (trimmedQuery.isEmpty()) true
+        else {
+          val kelasName = CourseHelpers.findKelas(state, s.kelas)?.nama.orEmpty()
+          s.nama.lowercase().contains(trimmedQuery) ||
+            s.hp.lowercase().contains(trimmedQuery) ||
+            kelasName.lowercase().contains(trimmedQuery)
+        }
       }
     }
   val filterOptions =
@@ -402,50 +441,50 @@ fun AdminSiswaScreen(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Bottom,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text("Siswa", style = MaterialTheme.typography.headlineLarge)
-          Text(
-            "${state.s.size} siswa · ${sem?.nama ?: ""}",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+      ScreenHeader(
+        eyebrow = "Direktori Peserta",
+        title = "Siswa",
+        subtitle = "${state.s.size} siswa · ${sem?.nama ?: ""}",
+        trailing = {
+          PrimaryButton(
+            text = "Tambah siswa",
+            onClick = onAddStudent,
+            testTag = "add_student_button",
           )
-        }
-        PrimaryButton(
-          text = "Tambah siswa",
-          onClick = onAddStudent,
-          testTag = "add_student_button",
-        )
-      }
+        },
+      )
     }
 
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        OutlinedTextField(
-          value = query,
-          onValueChange = onQueryChange,
-          placeholder = { Text("Cari nama siswa") },
-          leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-          singleLine = true,
-          shape = PremiumFieldShape,
-          colors = premiumFieldColors(),
-          modifier = Modifier.weight(1.2f).testTag("student_search_input"),
-        )
-        SelectDropdown(
-          label = "",
-          selectedKey = classFilter,
-          options = filterOptions,
-          onSelect = onClassFilterChange,
-          modifier = Modifier.weight(1f),
-          testTag = "student_class_filter",
-        )
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          PremiumSearchField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = "Cari nama, HP...",
+            modifier = Modifier.weight(1.35f),
+            testTag = "student_search_input",
+          )
+          CompactFilterDropdown(
+            selectedKey = classFilter,
+            options = filterOptions,
+            onSelect = onClassFilterChange,
+            modifier = Modifier.weight(1f),
+            testTag = "student_class_filter",
+          )
+        }
+        if (trimmedQuery.isNotEmpty() || classFilter.isNotBlank()) {
+          Text(
+            text = "Menampilkan ${filtered.size} dari ${state.s.size} siswa",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp),
+          )
+        }
       }
     }
 

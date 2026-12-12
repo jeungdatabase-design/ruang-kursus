@@ -23,6 +23,8 @@ data class SessionMetadata(
   val activeInstructor: String = "",
   val lastNotifiedDate: String = "",
   val notifiedKfStates: String = "",
+  val notifiedAdminKfIds: String = "",
+  val notifiedModuleIds: String = "",
   val fonnteLocalToken: String = "",
   val welcomeSettings: WelcomeWaSettings = WelcomeWaSettings(),
 )
@@ -37,6 +39,8 @@ class SessionStore(private val context: Context) {
     val ACTIVE_INSTRUCTOR = stringPreferencesKey("rk_active_instructor")
     val LAST_NOTIFIED_DATE = stringPreferencesKey("rk_last_notified_date")
     val NOTIFIED_KF_STATES = stringPreferencesKey("rk_notified_kf_states")
+    val NOTIFIED_ADMIN_KF_IDS = stringPreferencesKey("rk_notified_admin_kf_ids")
+    val NOTIFIED_MODULE_IDS = stringPreferencesKey("rk_notified_module_ids")
     val FONNTE_LOCAL_TOKEN = stringPreferencesKey("rk_fonnte_local_token")
     val WA_AUTO_WELCOME = booleanPreferencesKey("rk_wa_auto_welcome")
     val APP_DOWNLOAD_LINK = stringPreferencesKey("rk_app_download_link")
@@ -54,6 +58,8 @@ class SessionStore(private val context: Context) {
         activeInstructor = prefs[Keys.ACTIVE_INSTRUCTOR] ?: "",
         lastNotifiedDate = prefs[Keys.LAST_NOTIFIED_DATE] ?: "",
         notifiedKfStates = prefs[Keys.NOTIFIED_KF_STATES] ?: "",
+        notifiedAdminKfIds = prefs[Keys.NOTIFIED_ADMIN_KF_IDS] ?: "",
+        notifiedModuleIds = prefs[Keys.NOTIFIED_MODULE_IDS] ?: "",
         fonnteLocalToken = prefs[Keys.FONNTE_LOCAL_TOKEN] ?: "",
         welcomeSettings =
           WelcomeWaSettings(
@@ -97,6 +103,14 @@ class SessionStore(private val context: Context) {
     context.dataStore.edit { prefs -> prefs[Keys.NOTIFIED_KF_STATES] = encoded }
   }
 
+  suspend fun setNotifiedAdminKfIds(encoded: String) {
+    context.dataStore.edit { prefs -> prefs[Keys.NOTIFIED_ADMIN_KF_IDS] = encoded }
+  }
+
+  suspend fun setNotifiedModuleIds(encoded: String) {
+    context.dataStore.edit { prefs -> prefs[Keys.NOTIFIED_MODULE_IDS] = encoded }
+  }
+
   suspend fun setFonnteLocalToken(token: String) {
     context.dataStore.edit { prefs -> prefs[Keys.FONNTE_LOCAL_TOKEN] = token }
   }
@@ -118,6 +132,8 @@ class SessionStore(private val context: Context) {
       prefs.remove(Keys.ACTIVE_INSTRUCTOR)
       prefs.remove(Keys.LAST_NOTIFIED_DATE)
       prefs.remove(Keys.NOTIFIED_KF_STATES)
+      prefs.remove(Keys.NOTIFIED_ADMIN_KF_IDS)
+      prefs.remove(Keys.NOTIFIED_MODULE_IDS)
       prefs.remove(Keys.FONNTE_LOCAL_TOKEN)
     }
   }

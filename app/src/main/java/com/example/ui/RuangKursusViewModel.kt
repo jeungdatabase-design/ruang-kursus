@@ -61,7 +61,7 @@ data class LoginUiState(
 )
 
 class RuangKursusViewModel(application: Application) : AndroidViewModel(application) {
-  private val repository = CourseRepository(application)
+  private val repository = CourseRepository.getInstance(application)
 
   val courseState: StateFlow<CourseState> = repository.state
   val syncStatus: StateFlow<SyncStatus> = repository.syncStatus
@@ -109,6 +109,9 @@ class RuangKursusViewModel(application: Application) : AndroidViewModel(applicat
 
   private val _paymentSearchQuery = MutableStateFlow("")
   val paymentSearchQuery: StateFlow<String> = _paymentSearchQuery.asStateFlow()
+
+  private val _seenNotificationIds = MutableStateFlow<Set<String>>(emptySet())
+  val seenNotificationIds: StateFlow<Set<String>> = _seenNotificationIds.asStateFlow()
 
   private val _toastFlow = MutableSharedFlow<String>(extraBufferCapacity = 8)
   val toastFlow: SharedFlow<String> = _toastFlow.asSharedFlow()
@@ -186,7 +189,16 @@ class RuangKursusViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
+  fun markNotificationRead(id: String) {
+    _seenNotificationIds.value = _seenNotificationIds.value + id
+  }
+
+  fun markAllNotificationsRead(ids: Collection<String>) {
+    _seenNotificationIds.value = _seenNotificationIds.value + ids
+  }
+
   fun logout() {
+    _seenNotificationIds.value = emptySet()
     viewModelScope.launch {
       repository.logout()
     }
@@ -196,6 +208,10 @@ class RuangKursusViewModel(application: Application) : AndroidViewModel(applicat
     viewModelScope.launch {
       repository.syncNow(silent = false)
     }
+  }
+
+  fun setForegroundActive(active: Boolean) {
+    repository.setForegroundActive(active)
   }
 
   // Navigation
@@ -349,13 +365,7 @@ class RuangKursusViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   fun deleteStudent(id: String) {
-    repository.mutateAdminState { st ->
-      st.copy(
-        s = st.s.filterNot { it.id == id },
-        p = st.p.filterNot { it.siswa == id },
-        done = st.done - id,
-      )
-    }
+    repository.mutateAdminState { st -> CourseHelpers.deleteStudentCleanup(st, id) }
     _toastFlow.tryEmit("Siswa dihapus")
   }
 
@@ -546,32 +556,42 @@ class RuangKursusViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  fun toggleAttendance(studentId: String, checked: Boolean) {
+  fun toggleAttendance(studentId: String, checked: Boolean, allowOverride: Boolean = false) {
     val st = courseState.value
     val classId = _absenClassId.value.ifBlank { st.k.firstOrNull()?.id.orEmpty() }
     val dateIso = _absenDate.value
     val scheduledMod = CourseHelpers.moduleOnDate(st, classId, dateIso)
-    if (checked && scheduledMod != null && !CourseHelpers.isModuleDone(st, studentId, scheduledMod.id)) {
-      _toastFlow.tryEmit("Belum mempelajari modul praktik, tidak bisa dihadirkan")
+    val hasStudied = scheduledMod == null || CourseHelpers.isModuleDone(st, studentId, scheduledMod.id)
+    if (checked && !hasStudied && !allowOverride) {
+      _toastFlow.tryEmit("Siswa belum menyelesaikan modul praktik. Konfirmasi override untuk menghadirkan.")
       return
     }
     repository.mutateAdminState { state ->
-      val existing = state.a.firstOrNull { it.d == dateIso && it.k == classId }
+      val existing =
+        state.a.firstOrNull {
+          it.d == dateIso && it.k == classId && CourseHelpers.belongsToActiveSemester(state, it)
+        }
       val updatedList =
         if (existing == null) {
           val p = if (checked) listOf(studentId) else emptyList()
-          state.a + Absensi(d = dateIso, k = classId, p = p)
+          state.a + Absensi(d = dateIso, k = classId, sem = state.cur, p = p)
         } else {
           state.a.map { a ->
-            if (a.d == dateIso && a.k == classId) {
+            if (a === existing) {
               val np = if (checked) (a.p + studentId).distinct() else a.p.filterNot { it == studentId }
-              a.copy(p = np)
+              a.copy(sem = state.cur, p = np)
             } else a
           }
         }
       state.copy(a = updatedList)
     }
-    _toastFlow.tryEmit(if (checked) "Ditandai hadir" else "Hadir dibatalkan")
+    _toastFlow.tryEmit(
+      when {
+        !checked -> "Hadir dibatalkan"
+        !hasStudied -> "Ditandai hadir (override instruktur)"
+        else -> "Ditandai hadir"
+      }
+    )
   }
 
   fun saveMeeting(
@@ -662,8 +682,11 @@ class RuangKursusViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   fun acceptConfirmation(kfId: String) {
+    var accepted = false
     repository.mutateAdminState { st ->
       val target = st.kf.firstOrNull { it.id == kfId } ?: return@mutateAdminState st
+      if (target.st == "diterima") return@mutateAdminState st
+      accepted = true
       val updatedKf = st.kf.map { if (it.id == kfId) it.copy(st = "diterima") else it }
       val newPay =
         Pembayaran(
@@ -676,7 +699,11 @@ class RuangKursusViewModel(application: Application) : AndroidViewModel(applicat
         )
       st.copy(kf = updatedKf, p = st.p + newPay)
     }
-    _toastFlow.tryEmit("Pembayaran diterima dan dicatat")
+    if (accepted) {
+      _toastFlow.tryEmit("Pembayaran diterima dan dicatat")
+    } else {
+      _toastFlow.tryEmit("Konfirmasi ini sudah diterima sebelumnya")
+    }
   }
 
   fun rejectConfirmation(kfId: String, reason: String) {
@@ -807,6 +834,33 @@ class RuangKursusViewModel(application: Application) : AndroidViewModel(applicat
         },
         onFailure = { err ->
           _toastFlow.tryEmit(err.message ?: "Gagal mengirim konfirmasi")
+          onDone(false)
+        },
+      )
+    }
+  }
+
+  fun changeStudentPin(
+    oldPin: String,
+    newPin: String,
+    confirmPin: String,
+    onDone: (Boolean) -> Unit,
+  ) {
+    val err = CourseHelpers.validateStudentPinChange(oldPin, newPin, confirmPin)
+    if (err != null) {
+      _toastFlow.tryEmit(err)
+      onDone(false)
+      return
+    }
+    viewModelScope.launch {
+      val res = repository.changeStudentPin(oldPin, newPin)
+      res.fold(
+        onSuccess = {
+          _toastFlow.tryEmit("PIN login berhasil diperbarui")
+          onDone(true)
+        },
+        onFailure = { ex ->
+          _toastFlow.tryEmit(ex.message ?: "Gagal mengubah PIN")
           onDone(false)
         },
       )

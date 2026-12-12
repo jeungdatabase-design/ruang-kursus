@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Close
@@ -65,6 +66,7 @@ import com.example.ui.components.GoldButton
 import com.example.ui.components.PremiumCard
 import com.example.ui.components.PremiumFieldShape
 import com.example.ui.components.PrimaryButton
+import com.example.ui.components.ScreenHeader
 import com.example.ui.components.SelectDropdown
 import com.example.ui.components.StatusTag
 import com.example.ui.components.TagTone
@@ -106,22 +108,19 @@ fun AdminWaScreen(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Bottom,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text("Notifikasi WhatsApp", style = MaterialTheme.typography.headlineLarge)
-          Text(
-            "Jadwal, tagihan, dan ucapan lunas lewat Fonnte",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+      ScreenHeader(
+        eyebrow = "Otomasi Komunikasi",
+        title = "Notifikasi WhatsApp",
+        subtitle = "Jadwal, tagihan, dan ucapan lunas lewat Fonnte",
+        trailing = {
+          GhostButton(
+            text = "Kembali",
+            onClick = onBack,
+            leadingIcon = Icons.AutoMirrored.Filled.ArrowBack,
+            testTag = "wa_back_button",
           )
-        }
-        Spacer(Modifier.width(10.dp))
-        GhostButton(text = "Kembali", onClick = onBack, testTag = "wa_back_button")
-      }
+        },
+      )
     }
 
     if (waState.error != null && cfg == null) {
@@ -216,10 +215,10 @@ fun AdminWaScreen(
           shape = PremiumFieldShape,
           colors = premiumFieldColors(),
         )
-        if (cfg.adaToken && !waState.hasLocalFonnteToken) {
+        if (cfg.adaToken && !waState.hasLocalFonnteToken && cfg.pDaftar == null) {
           Spacer(Modifier.height(6.dp))
           Text(
-            "Untuk kirim otomatis info akun siswa baru dari HP ini, tempel token lalu ketuk Simpan sekali.",
+            "Untuk kirim otomatis info akun siswa baru dari HP ini, tempel token lalu ketuk Simpan sekali (atau perbarui supabase-wa.sql).",
             style = MaterialTheme.typography.bodySmall,
             color = ext.goldText,
           )

@@ -26,8 +26,8 @@ interface CacheDao {
 
   @Transaction
   suspend fun syncCachedRowsIncremental(upserts: List<CachedRowEntity>, deleteKeys: List<String>) {
-    if (deleteKeys.isNotEmpty()) {
-      deleteCachedRowsByKeys(deleteKeys)
+    deleteKeys.chunked(500).forEach { chunk ->
+      deleteCachedRowsByKeys(chunk)
     }
     if (upserts.isNotEmpty()) {
       insertCachedRows(upserts)
@@ -48,6 +48,19 @@ interface CacheDao {
 
   @Query("DELETE FROM synced_snapshot")
   suspend fun clearSyncedSnapshot()
+
+  @Query("DELETE FROM synced_snapshot WHERE rowKey IN (:keys)")
+  suspend fun deleteSyncedSnapshotByKeys(keys: List<String>)
+
+  @Transaction
+  suspend fun syncSyncedSnapshotIncremental(upserts: List<SyncedSnapshotEntity>, deleteKeys: List<String>) {
+    deleteKeys.chunked(500).forEach { chunk ->
+      deleteSyncedSnapshotByKeys(chunk)
+    }
+    if (upserts.isNotEmpty()) {
+      insertSyncedSnapshot(upserts)
+    }
+  }
 
   @Transaction
   suspend fun replaceSyncedSnapshot(rows: List<SyncedSnapshotEntity>) {

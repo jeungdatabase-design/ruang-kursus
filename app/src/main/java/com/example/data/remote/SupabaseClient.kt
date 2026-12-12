@@ -224,6 +224,23 @@ class SupabaseClient {
     rpcRaw("rk_ganti_sandi", body)
   }
 
+  suspend fun changeStudentPin(token: String, oldPin: String, newPin: String) {
+    val body =
+      JSONObject().apply {
+        put("p_token", token)
+        put("p_lama", oldPin)
+        put("p_baru", newPin)
+      }
+    try {
+      rpcRaw("rk_ganti_pin", body)
+    } catch (e: ApiException) {
+      if (e.code == 404) {
+        throw ApiException("Jalankan dulu file supabase-pin.sql di Supabase > SQL Editor.", 404)
+      }
+      throw e
+    }
+  }
+
   suspend fun logout(token: String) {
     val body = JSONObject().apply { put("p_token", token) }
     rpcRaw("rk_keluar", body)
@@ -253,6 +270,7 @@ class SupabaseClient {
       }
     }
     val hasTagih = cfgObj.has("pTagih") && !cfgObj.isNull("pTagih")
+    val hasDaftar = cfgObj.has("pDaftar") && !cfgObj.isNull("pDaftar")
     val cfg =
       WaConfig(
         aktif = cfgObj.optBoolean("aktif", false),
@@ -272,6 +290,13 @@ class SupabaseClient {
           if (hasTagih && !cfgObj.isNull("pLunas")) cfgObj.optString("pLunas", "")
           else if (hasTagih) ""
           else null,
+        welcomeAuto =
+          if (cfgObj.has("welcomeAuto") && !cfgObj.isNull("welcomeAuto")) cfgObj.optBoolean("welcomeAuto", true)
+          else null,
+        appLink =
+          if (cfgObj.has("appLink") && !cfgObj.isNull("appLink")) cfgObj.optString("appLink", "")
+          else null,
+        pDaftar = if (hasDaftar) cfgObj.optString("pDaftar", "") else null,
         adaToken = cfgObj.optBoolean("adaToken", false),
       )
 
@@ -315,6 +340,9 @@ class SupabaseClient {
           put("pTagih", cfg.pTagih)
           put("pLunas", cfg.pLunas.orEmpty())
         }
+        if (cfg.welcomeAuto != null) put("welcomeAuto", cfg.welcomeAuto)
+        if (cfg.appLink != null) put("appLink", cfg.appLink)
+        if (cfg.pDaftar != null) put("pDaftar", cfg.pDaftar)
       }
     val body =
       JSONObject().apply {
@@ -343,6 +371,17 @@ class SupabaseClient {
     val body = JSONObject().apply { put("p_token", token) }
     val raw = rpcRaw("rk_wa_tagih_sekarang", body).trim()
     return raw.toIntOrNull() ?: 0
+  }
+
+  suspend fun sendWelcomeWa(token: String, nama: String, phone: String, message: String) {
+    val body =
+      JSONObject().apply {
+        put("p_token", token)
+        put("p_nama", nama)
+        put("p_nomor", phone)
+        put("p_pesan", message)
+      }
+    rpcRaw("rk_wa_daftar", body)
   }
 
   suspend fun sendFonnteDirect(fonnteToken: String, targetPhone: String, message: String) =
@@ -438,25 +477,86 @@ class SupabaseClient {
     )
   }
 
-  fun serializeStateToRows(state: CourseState): Map<String, RowPayload> {
+  fun serializeStateToRows(
+    state: CourseState,
+    prevState: CourseState? = null,
+    prevRows: Map<String, RowPayload> = emptyMap(),
+  ): Map<String, RowPayload> {
     val map = LinkedHashMap<String, RowPayload>()
+    val canReuse = prevState != null && prevRows.isNotEmpty()
+
     fun put(kind: String, id: String, pos: Int, json: String) {
       map["$kind|$id"] = RowPayload(kind = kind, id = id, pos = pos, dataJson = json)
     }
 
-    state.sem.forEachIndexed { idx, item -> put("sem", item.id, idx, semAdapter.toJson(item)) }
-    state.k.forEachIndexed { idx, item -> put("k", item.id, idx, kelasAdapter.toJson(item)) }
-    state.s.forEachIndexed { idx, item -> put("s", item.id, idx, siswaAdapter.toJson(item)) }
-    state.p.forEachIndexed { idx, item -> put("p", item.id, idx, bayarAdapter.toJson(item)) }
-    state.a.forEachIndexed { idx, item ->
-      put("a", "${item.d}_${item.k}", idx, absenAdapter.toJson(item))
+    fun <T> serializeList(
+      kind: String,
+      items: List<T>,
+      prevItems: List<T>?,
+      idOf: (T) -> String,
+      toJson: (T) -> String,
+    ) {
+      val reusePrevById =
+        if (canReuse && prevItems != null && items !== prevItems) {
+          val byId = HashMap<String, T>(prevItems.size * 2)
+          for (p in prevItems) byId[idOf(p)] = p
+          byId
+        } else {
+          null
+        }
+      items.forEachIndexed { idx, item ->
+        val id = idOf(item)
+        val key = "$kind|$id"
+        val prevRow = if (canReuse) prevRows[key] else null
+        val isIdenticalRef =
+          when {
+            !canReuse || prevRow == null -> false
+            items === prevItems -> true
+            else -> reusePrevById?.get(id) === item
+          }
+        if (isIdenticalRef && prevRow != null) {
+          map[key] = if (prevRow.pos == idx) prevRow else prevRow.copy(pos = idx)
+        } else {
+          put(kind, id, idx, toJson(item))
+        }
+      }
     }
-    state.m.forEachIndexed { idx, item -> put("m", item.id, idx, modulAdapter.toJson(item)) }
-    state.j.forEachIndexed { idx, item -> put("j", item.id, idx, jadwalAdapter.toJson(item)) }
-    state.rek.forEachIndexed { idx, item -> put("rek", item.id, idx, rekAdapter.toJson(item)) }
-    state.kf.forEachIndexed { idx, item -> put("kf", item.id, idx, kfAdapter.toJson(item)) }
-    state.done.forEach { (sid, list) -> put("done", sid, 0, strListAdapter.toJson(list)) }
-    if (state.cur.isNotEmpty()) put("meta", "cur", 0, strAdapter.toJson(state.cur))
+
+    serializeList("sem", state.sem, prevState?.sem, { it.id }, { semAdapter.toJson(it) })
+    serializeList("k", state.k, prevState?.k, { it.id }, { kelasAdapter.toJson(it) })
+    serializeList("s", state.s, prevState?.s, { it.id }, { siswaAdapter.toJson(it) })
+    serializeList("p", state.p, prevState?.p, { it.id }, { bayarAdapter.toJson(it) })
+    serializeList(
+      "a",
+      state.a,
+      prevState?.a,
+      { item -> if (item.sem.isNotBlank()) "${item.sem}_${item.d}_${item.k}" else "${item.d}_${item.k}" },
+      { absenAdapter.toJson(it) },
+    )
+    serializeList("m", state.m, prevState?.m, { it.id }, { modulAdapter.toJson(it) })
+    serializeList("j", state.j, prevState?.j, { it.id }, { jadwalAdapter.toJson(it) })
+    serializeList("rek", state.rek, prevState?.rek, { it.id }, { rekAdapter.toJson(it) })
+    serializeList("kf", state.kf, prevState?.kf, { it.id }, { kfAdapter.toJson(it) })
+
+    val prevDone = if (canReuse) prevState?.done else null
+    state.done.forEach { (sid, list) ->
+      val key = "done|$sid"
+      val prevRow = if (canReuse) prevRows[key] else null
+      if (canReuse && prevRow != null && prevDone?.get(sid) === list) {
+        map[key] = if (prevRow.pos == 0) prevRow else prevRow.copy(pos = 0)
+      } else {
+        put("done", sid, 0, strListAdapter.toJson(list))
+      }
+    }
+
+    if (state.cur.isNotEmpty()) {
+      val prevMeta = if (canReuse) prevRows["meta|cur"] else null
+      if (canReuse && prevMeta != null && prevState?.cur == state.cur) {
+        map["meta|cur"] = prevMeta
+      } else {
+        put("meta", "cur", 0, strAdapter.toJson(state.cur))
+      }
+    }
     return map
   }
 

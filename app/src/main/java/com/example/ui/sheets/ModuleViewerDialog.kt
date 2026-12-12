@@ -1,5 +1,6 @@
 package com.example.ui.sheets
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
@@ -7,16 +8,24 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,11 +34,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -42,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,7 +66,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -72,9 +81,53 @@ import com.example.ui.components.StatusTag
 import com.example.ui.components.TagTone
 import com.example.ui.theme.LocalExtendedColors
 import com.example.util.CourseHelpers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private class PdfRenderSession(
+  private val file: File,
+  private val pfd: ParcelFileDescriptor,
+  private val renderer: PdfRenderer,
+) {
+  val pageCount: Int = renderer.pageCount
+  private val mutex = Mutex()
+  @Volatile var isClosed: Boolean = false
+    private set
+
+  suspend fun renderPage(index: Int, targetWidth: Int = 1080): Bitmap? =
+    mutex.withLock {
+      if (isClosed || index < 0 || index >= pageCount) return@withLock null
+      runCatching {
+        renderer.openPage(index).use { page ->
+          val pageW = page.width.coerceAtLeast(1)
+          val pageH = page.height.coerceAtLeast(1)
+          val scale = targetWidth.toFloat() / pageW.toFloat()
+          val targetH = (pageH * scale).toInt().coerceIn(1, 4096)
+          val bmp = Bitmap.createBitmap(targetWidth, targetH, Bitmap.Config.ARGB_8888)
+          bmp.eraseColor(AndroidColor.WHITE)
+          page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+          bmp
+        }
+      }.getOrNull()
+    }
+
+  suspend fun closeSafely() {
+    mutex.withLock {
+      if (isClosed) return@withLock
+      isClosed = true
+      runCatching { renderer.close() }
+      runCatching { pfd.close() }
+      runCatching { file.delete() }
+    }
+  }
+}
 
 @Composable
 fun ModuleViewerDialog(
@@ -83,6 +136,8 @@ fun ModuleViewerDialog(
   onDismiss: () -> Unit,
   onMarkDone: (String, Boolean) -> Unit,
   onOpenNext: (Modul) -> Unit,
+  onShowToast: (String) -> Unit = {},
+  onCopyText: (String, String) -> Unit = { _, _ -> },
 ) {
   val context = LocalContext.current
   val ext = LocalExtendedColors.current
@@ -177,7 +232,7 @@ fun ModuleViewerDialog(
                 if (modul.link.isNotBlank()) {
                   GhostButton(
                     text = "Buka tautan materi",
-                    onClick = { openExternalUrl(context, modul.link) },
+                    onClick = { openExternalUrl(context, modul.link, onShowToast) },
                     testTag = "open_module_link_button",
                   )
                 }
@@ -194,14 +249,35 @@ fun ModuleViewerDialog(
                       settings.javaScriptEnabled = false
                       settings.allowFileAccess = false
                       settings.allowContentAccess = false
+                      settings.domStorageEnabled = false
                       settings.setSupportZoom(true)
                       settings.builtInZoomControls = true
                       settings.displayZoomControls = false
                       setBackgroundColor(AndroidColor.TRANSPARENT)
+                      webViewClient =
+                        object : WebViewClient() {
+                          override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                          ): Boolean {
+                            val url = request?.url?.toString().orEmpty()
+                            if (url.startsWith("http://") || url.startsWith("https://")) {
+                              openExternalUrl(ctx, url, onShowToast)
+                            }
+                            return true
+                          }
+                        }
                     }
                   },
                   update = { webView ->
                     webView.loadDataWithBaseURL(null, htmlDoc, "text/html", "UTF-8", null)
+                  },
+                  onRelease = { webView ->
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
+                    webView.clearHistory()
+                    webView.removeAllViews()
+                    webView.destroy()
                   },
                   modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
@@ -210,7 +286,7 @@ fun ModuleViewerDialog(
                   Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
                     GhostButton(
                       text = "Buka tautan materi",
-                      onClick = { openExternalUrl(context, modul.link) },
+                      onClick = { openExternalUrl(context, modul.link, onShowToast) },
                       testTag = "open_html_link_button",
                     )
                   }
@@ -219,11 +295,15 @@ fun ModuleViewerDialog(
             }
 
             ModuleType.PDF -> {
-              PdfModuleContent(modul = modul)
+              PdfModuleContent(modul = modul, onShowToast = onShowToast)
             }
 
             ModuleType.VIDEO -> {
-              VideoModuleContent(modul = modul)
+              VideoModuleContent(
+                modul = modul,
+                onShowToast = onShowToast,
+                onCopyText = onCopyText,
+              )
             }
           }
         }
@@ -283,14 +363,27 @@ fun ModuleViewerDialog(
 }
 
 @Composable
-private fun PdfModuleContent(modul: Modul) {
+private fun PdfModuleContent(
+  modul: Modul,
+  onShowToast: (String) -> Unit,
+) {
   val context = LocalContext.current
   val ext = LocalExtendedColors.current
-  var pages by remember(modul.id, modul.file) { mutableStateOf<List<Bitmap>>(emptyList()) }
+  var session by remember(modul.id, modul.file) { mutableStateOf<PdfRenderSession?>(null) }
   var isLoading by remember(modul.id, modul.file) { mutableStateOf(modul.file.isNotBlank()) }
   var errorMsg by remember(modul.id, modul.file) { mutableStateOf<String?>(null) }
 
+  DisposableEffect(session) {
+    val active = session
+    onDispose {
+      if (active != null) {
+        CoroutineScope(Dispatchers.IO).launch { active.closeSafely() }
+      }
+    }
+  }
+
   LaunchedEffect(modul.id, modul.file) {
+    session = null
     if (modul.file.isBlank()) {
       isLoading = false
       return@LaunchedEffect
@@ -299,34 +392,45 @@ private fun PdfModuleContent(modul: Modul) {
     errorMsg = null
     val result =
       withContext(Dispatchers.IO) {
-        runCatching {
-          val b64 = modul.file.substringAfter("base64,", modul.file)
-          val bytes = Base64.decode(b64, Base64.DEFAULT)
-          val pdfFile = File(context.cacheDir, "mod_${modul.id}.pdf")
-          pdfFile.writeBytes(bytes)
-          val rendered = mutableListOf<Bitmap>()
-          ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            PdfRenderer(pfd).use { renderer ->
-              val maxPages = minOf(renderer.pageCount, 30)
-              for (i in 0 until maxPages) {
-                renderer.openPage(i).use { page ->
-                  val targetW = 1080
-                  val scale = targetW.toFloat() / page.width.coerceAtLeast(1)
-                  val targetH = (page.height * scale).toInt().coerceAtLeast(1)
-                  val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                  bmp.eraseColor(AndroidColor.WHITE)
-                  page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                  rendered.add(bmp)
-                }
-              }
-            }
+        var createdFile: File? = null
+        var openedPfd: ParcelFileDescriptor? = null
+        var openedRenderer: PdfRenderer? = null
+        val outcome =
+          runCatching {
+            // Clean up legacy root mod_*.pdf files and previous cached PDFs
+            context.cacheDir
+              .listFiles { f -> f.isFile && f.name.startsWith("mod_") && f.name.endsWith(".pdf") }
+              ?.forEach { it.delete() }
+            val pdfDir = File(context.cacheDir, "pdf_cache").apply { mkdirs() }
+            pdfDir.listFiles()?.forEach { it.delete() }
+
+            val b64 = modul.file.substringAfter("base64,", modul.file)
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            val safeId = modul.id.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "modul" }
+            val pdfFile = File.createTempFile("mod_${safeId}_", ".pdf", pdfDir)
+            createdFile = pdfFile
+            pdfFile.writeBytes(bytes)
+            val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            openedPfd = pfd
+            val renderer = PdfRenderer(pfd)
+            openedRenderer = renderer
+            PdfRenderSession(file = pdfFile, pfd = pfd, renderer = renderer)
           }
-          rendered.toList()
+
+        if (outcome.isFailure || !isActive) {
+          withContext(NonCancellable) {
+            runCatching { openedRenderer?.close() }
+            runCatching { openedPfd?.close() }
+            runCatching { createdFile?.delete() }
+          }
         }
+        outcome
       }
+
+    if (!isActive) return@LaunchedEffect
     result.fold(
       onSuccess = {
-        pages = it
+        session = it
         isLoading = false
       },
       onFailure = {
@@ -336,91 +440,179 @@ private fun PdfModuleContent(modul: Modul) {
     )
   }
 
-  Column(
-    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+  val activeSession = session
+  LazyColumn(
+    modifier = Modifier.fillMaxSize(),
+    contentPadding = PaddingValues(18.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     if (modul.fname.isNotBlank() || modul.link.isNotBlank()) {
-      Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = ext.goldSoft,
-        border = BorderStroke(1.dp, ext.goldAccent.copy(alpha = 0.35f)),
-      ) {
-        Row(
-          modifier = Modifier.padding(12.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
+      item(key = "pdf_header") {
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(14.dp),
+          color = ext.goldSoft,
+          border = BorderStroke(1.dp, ext.goldAccent.copy(alpha = 0.35f)),
         ) {
-          Icon(Icons.Filled.PictureAsPdf, contentDescription = null, tint = ext.goldText)
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              modul.fname.ifBlank { "Materi PDF" },
-              style = MaterialTheme.typography.titleSmall,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-            if (pages.isNotEmpty()) {
+          Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(Icons.Filled.PictureAsPdf, contentDescription = null, tint = ext.goldText)
+            Column(modifier = Modifier.weight(1f)) {
               Text(
-                "${pages.size} halaman",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modul.fname.ifBlank { "Materi PDF" },
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (activeSession != null) {
+                Text(
+                  "${activeSession.pageCount} halaman",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+            if (modul.link.isNotBlank()) {
+              GhostButton(
+                text = "Buka tautan",
+                onClick = { openExternalUrl(context, modul.link, onShowToast) },
+                testTag = "open_pdf_link_button",
               )
             }
-          }
-          if (modul.link.isNotBlank()) {
-            GhostButton(
-              text = "Buka tautan",
-              onClick = { openExternalUrl(context, modul.link) },
-              testTag = "open_pdf_link_button",
-            )
           }
         }
       }
     }
 
     if (modul.isi.isNotBlank()) {
-      Text(modul.isi, style = MaterialTheme.typography.bodyMedium)
+      item(key = "pdf_desc") {
+        Text(modul.isi, style = MaterialTheme.typography.bodyMedium)
+      }
     }
 
     when {
       isLoading -> {
-        Column(
-          modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-          CircularProgressIndicator(color = ext.goldAccent, modifier = Modifier.size(30.dp), strokeWidth = 2.5.dp)
+        item(key = "pdf_loading") {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            CircularProgressIndicator(color = ext.goldAccent, modifier = Modifier.size(30.dp), strokeWidth = 2.5.dp)
+            Text(
+              "Menyiapkan dokumen PDF…",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+      errorMsg != null -> {
+        item(key = "pdf_error") {
+          Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = ext.badFg)
+        }
+      }
+      (activeSession == null || activeSession.pageCount == 0) && modul.link.isBlank() -> {
+        item(key = "pdf_empty") {
           Text(
-            "Menyiapkan halaman PDF…",
-            style = MaterialTheme.typography.bodySmall,
+            "Belum ada file PDF atau tautan.",
+            style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
       }
-      errorMsg != null -> {
-        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = ext.badFg)
+      activeSession != null && activeSession.pageCount > 0 -> {
+        items(
+          count = activeSession.pageCount,
+          key = { idx -> "${modul.id}_page_$idx" },
+        ) { idx ->
+          PdfPageItem(session = activeSession, pageIndex = idx)
+        }
       }
-      pages.isEmpty() && modul.link.isBlank() -> {
-        Text(
-          "Belum ada file PDF atau tautan.",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+    }
+  }
+}
+
+@Composable
+private fun PdfPageItem(
+  session: PdfRenderSession,
+  pageIndex: Int,
+) {
+  val ext = LocalExtendedColors.current
+  var bitmap by remember(session, pageIndex) { mutableStateOf<Bitmap?>(null) }
+  var pageFailed by remember(session, pageIndex) { mutableStateOf(false) }
+
+  DisposableEffect(session, pageIndex) {
+    onDispose {
+      val toRecycle = bitmap
+      bitmap = null
+      if (toRecycle != null && !toRecycle.isRecycled) {
+        toRecycle.recycle()
+      }
+    }
+  }
+
+  LaunchedEffect(session, pageIndex) {
+    pageFailed = false
+    val rendered = withContext(Dispatchers.IO) { session.renderPage(pageIndex) }
+    if (!isActive) {
+      if (rendered != null && !rendered.isRecycled) rendered.recycle()
+      return@LaunchedEffect
+    }
+    if (rendered != null) {
+      val prev = bitmap
+      bitmap = rendered
+      if (prev != null && prev !== rendered && !prev.isRecycled) prev.recycle()
+    } else if (!session.isClosed) {
+      pageFailed = true
+    }
+  }
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(12.dp),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    shadowElevation = 2.dp,
+  ) {
+    val activeBitmap = bitmap
+    when {
+      activeBitmap != null && !activeBitmap.isRecycled -> {
+        Image(
+          bitmap = activeBitmap.asImageBitmap(),
+          contentDescription = "Halaman PDF ${pageIndex + 1}",
+          modifier = Modifier.fillMaxWidth(),
+          contentScale = ContentScale.FillWidth,
         )
       }
+      pageFailed -> {
+        Box(
+          modifier = Modifier.fillMaxWidth().padding(24.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            "Halaman ${pageIndex + 1} gagal dimuat.",
+            style = MaterialTheme.typography.bodySmall,
+            color = ext.badFg,
+          )
+        }
+      }
       else -> {
-        pages.forEachIndexed { idx, bmp ->
-          Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            shadowElevation = 2.dp,
+        Box(
+          modifier = Modifier.fillMaxWidth().aspectRatio(0.707f).background(Color.White),
+          contentAlignment = Alignment.Center,
+        ) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Image(
-              bitmap = bmp.asImageBitmap(),
-              contentDescription = "Halaman PDF ${idx + 1}",
-              modifier = Modifier.fillMaxWidth(),
-              contentScale = ContentScale.FillWidth,
+            CircularProgressIndicator(color = ext.goldAccent, modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+            Text(
+              "Memuat halaman ${pageIndex + 1}…",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
         }
@@ -429,61 +621,285 @@ private fun PdfModuleContent(modul: Modul) {
   }
 }
 
+private const val VIDEO_PLAYER_BASE_URL = "https://ruang-kursus.app/"
+
 @Composable
-private fun VideoModuleContent(modul: Modul) {
+private fun VideoModuleContent(
+  modul: Modul,
+  onShowToast: (String) -> Unit,
+  onCopyText: (String, String) -> Unit,
+) {
   val context = LocalContext.current
   val ext = LocalExtendedColors.current
-  val ytId = remember(modul.link) { CourseHelpers.youtubeId(modul.link) }
+  val embedTarget = remember(modul.link) { CourseHelpers.resolveVideoEmbed(modul.link) }
+  val embedHtml = remember(embedTarget) { embedTarget?.let { buildVideoEmbedHtml(it) } }
+  var isPlayerLoading by remember(embedHtml) { mutableStateOf(embedHtml != null) }
+  var playerError by remember(embedHtml) { mutableStateOf(false) }
+  var reloadNonce by remember(embedHtml) { mutableStateOf(0) }
+  var fullscreenView by remember(embedHtml) { mutableStateOf<View?>(null) }
+  var fullscreenCallback by remember(embedHtml) { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+  val activeFsView = fullscreenView
+  if (activeFsView != null) {
+    Dialog(
+      onDismissRequest = { fullscreenCallback?.onCustomViewHidden() },
+      properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+      BackHandler {
+        fullscreenCallback?.onCustomViewHidden()
+      }
+      Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+          factory = {
+            (activeFsView.parent as? ViewGroup)?.removeView(activeFsView)
+            activeFsView.apply {
+              layoutParams =
+                ViewGroup.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+          },
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+    }
+  }
 
   Column(
     modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
     verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
-    Surface(
-      modifier = Modifier.fillMaxWidth(),
-      shape = RoundedCornerShape(18.dp),
-      color = ext.heroStart,
-    ) {
-      Column(
-        modifier =
-          Modifier.fillMaxWidth()
-            .background(Brush.linearGradient(listOf(ext.heroEnd, ext.heroStart)))
-            .padding(22.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    if (embedTarget != null && embedHtml != null) {
+      Surface(
+        modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).testTag("video_player_container"),
+        shape = RoundedCornerShape(16.dp),
+        color = Color.Black,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
       ) {
-        Box(
-          modifier =
-            Modifier.size(64.dp)
-              .clip(RoundedCornerShape(18.dp))
-              .background(ext.heroAccent.copy(alpha = 0.2f)),
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            Icons.Filled.PlayArrow,
-            contentDescription = null,
-            tint = ext.heroAccent,
-            modifier = Modifier.size(36.dp),
+        Box(modifier = Modifier.fillMaxSize()) {
+          val loadKey = "$embedHtml#$reloadNonce"
+          AndroidView(
+            factory = { ctx ->
+              WebView(ctx).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.loadWithOverviewMode = true
+                settings.useWideViewPort = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.setSupportZoom(false)
+                settings.builtInZoomControls = false
+                settings.displayZoomControls = false
+                setBackgroundColor(AndroidColor.BLACK)
+                webViewClient =
+                  object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                      view: WebView?,
+                      request: WebResourceRequest?,
+                    ): Boolean {
+                      val url = request?.url?.toString().orEmpty()
+                      if (request?.isForMainFrame != true) {
+                        return false
+                      }
+                      if (url.startsWith(VIDEO_PLAYER_BASE_URL)) {
+                        return false
+                      }
+                      if (url.startsWith("http://") || url.startsWith("https://")) {
+                        openExternalUrl(ctx, url, onShowToast)
+                      }
+                      return true
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                      isPlayerLoading = false
+                    }
+
+                    override fun onReceivedError(
+                      view: WebView?,
+                      request: WebResourceRequest?,
+                      error: WebResourceError?,
+                    ) {
+                      if (request?.isForMainFrame == true) {
+                        isPlayerLoading = false
+                        playerError = true
+                      }
+                    }
+                  }
+                webChromeClient =
+                  object : WebChromeClient() {
+                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                      if (newProgress >= 85) {
+                        isPlayerLoading = false
+                      }
+                    }
+
+                    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                      if (view == null) {
+                        callback?.onCustomViewHidden()
+                        return
+                      }
+                      if (fullscreenView != null) {
+                        callback?.onCustomViewHidden()
+                        return
+                      }
+                      fullscreenView = view
+                      fullscreenCallback = callback
+                    }
+
+                    override fun onHideCustomView() {
+                      val cb = fullscreenCallback
+                      fullscreenView = null
+                      fullscreenCallback = null
+                      cb?.onCustomViewHidden()
+                    }
+                  }
+              }
+            },
+            update = { webView ->
+              if (webView.tag != loadKey) {
+                webView.tag = loadKey
+                webView.loadDataWithBaseURL(VIDEO_PLAYER_BASE_URL, embedHtml, "text/html", "UTF-8", null)
+              }
+            },
+            onRelease = { webView ->
+              val cb = fullscreenCallback
+              fullscreenView = null
+              fullscreenCallback = null
+              cb?.onCustomViewHidden()
+              webView.stopLoading()
+              webView.loadUrl("about:blank")
+              webView.onPause()
+              webView.clearHistory()
+              webView.removeAllViews()
+              webView.destroy()
+            },
+            modifier = Modifier.fillMaxSize(),
           )
+
+          if (isPlayerLoading && !playerError) {
+            Box(
+              modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.7f)),
+              contentAlignment = Alignment.Center,
+            ) {
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                CircularProgressIndicator(color = ext.goldAccent, modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                Text(
+                  "Memuat pemutar video…",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = Color.White,
+                )
+              }
+            }
+          }
+
+          if (playerError) {
+            Box(
+              modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.88f)).padding(16.dp),
+              contentAlignment = Alignment.Center,
+            ) {
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Text(
+                  "Pemutar video tidak dapat memuat tautan ini.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = Color.White,
+                )
+                GoldButton(
+                  text = "Muat ulang",
+                  onClick = {
+                    playerError = false
+                    isPlayerLoading = true
+                    reloadNonce++
+                  },
+                )
+              }
+            }
+          }
         }
-        Text(
-          if (ytId != null) "Video YouTube ($ytId)" else "Materi Video",
-          style = MaterialTheme.typography.titleMedium,
-          color = Color.White,
-        )
-        if (modul.link.isNotBlank()) {
-          GoldButton(
-            text = "Putar video",
-            onClick = { openExternalUrl(context, modul.link) },
+      }
+
+      if (modul.link.isNotBlank()) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          GhostButton(
+            text = "Buka di luar",
+            onClick = { openExternalUrl(context, modul.link, onShowToast) },
+            modifier = Modifier.weight(1f),
             testTag = "open_video_button",
           )
-        } else {
-          Text(
-            "Tautan video belum ditambahkan.",
-            style = MaterialTheme.typography.bodySmall,
-            color = ext.heroMuted,
+          GhostButton(
+            text = "Salin tautan",
+            onClick = { onCopyText(normalizeExternalUrl(modul.link), "Tautan video") },
+            modifier = Modifier.weight(1f),
+            testTag = "copy_video_link_button",
           )
         }
+      }
+    } else {
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = ext.heroStart,
+      ) {
+        Column(
+          modifier =
+            Modifier.fillMaxWidth()
+              .background(Brush.linearGradient(listOf(ext.heroEnd, ext.heroStart)))
+              .padding(22.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Box(
+            modifier =
+              Modifier.size(64.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(ext.heroAccent.copy(alpha = 0.2f)),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              Icons.Filled.PlayArrow,
+              contentDescription = null,
+              tint = ext.heroAccent,
+              modifier = Modifier.size(36.dp),
+            )
+          }
+          Text(
+            "Materi Video",
+            style = MaterialTheme.typography.titleMedium,
+            color = Color.White,
+          )
+          if (modul.link.isNotBlank()) {
+            GoldButton(
+              text = "Putar video",
+              onClick = { openExternalUrl(context, modul.link, onShowToast) },
+              testTag = "open_video_button",
+            )
+          } else {
+            Text(
+              "Tautan video belum ditambahkan.",
+              style = MaterialTheme.typography.bodySmall,
+              color = ext.heroMuted,
+            )
+          }
+        }
+      }
+
+      if (modul.link.isNotBlank()) {
+        GhostButton(
+          text = "Salin tautan video",
+          onClick = { onCopyText(normalizeExternalUrl(modul.link), "Tautan video") },
+          modifier = Modifier.fillMaxWidth(),
+          testTag = "copy_video_link_button",
+        )
       }
     }
 
@@ -494,18 +910,96 @@ private fun VideoModuleContent(modul: Modul) {
   }
 }
 
-private fun openExternalUrl(context: android.content.Context, rawUrl: String) {
+private fun buildVideoEmbedHtml(target: CourseHelpers.VideoEmbedTarget): String {
+  val playerTag =
+    when (target) {
+      is CourseHelpers.VideoEmbedTarget.Iframe -> {
+        val safeSrc = CourseHelpers.htmlEscapeAttr(target.embedUrl)
+        """
+        <iframe
+          src="$safeSrc"
+          title="Video materi"
+          referrerpolicy="strict-origin-when-cross-origin"
+          allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+          allowfullscreen
+          style="position:fixed;inset:0;width:100%;height:100%;border:0;background:#000;">
+        </iframe>
+        """.trimIndent()
+      }
+      is CourseHelpers.VideoEmbedTarget.DirectVideo -> {
+        val safeSrc = CourseHelpers.htmlEscapeAttr(target.mediaUrl)
+        """
+        <video
+          controls
+          playsinline
+          preload="metadata"
+          style="position:fixed;inset:0;width:100%;height:100%;background:#000;object-fit:contain;">
+          <source src="$safeSrc">
+        </video>
+        """.trimIndent()
+      }
+    }
+
+  return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+      <meta name="referrer" content="strict-origin-when-cross-origin">
+      <style>
+        html, body {
+          margin: 0;
+          padding: 0;
+          width: 100%;
+          height: 100%;
+          background: #000;
+          overflow: hidden;
+        }
+      </style>
+    </head>
+    <body>
+      $playerTag
+    </body>
+    </html>
+  """.trimIndent()
+}
+
+private fun normalizeExternalUrl(rawUrl: String): String {
   val trimmed = rawUrl.trim()
-  if (trimmed.isEmpty()) return
-  val normalized =
-    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
+  if (trimmed.isEmpty()) return ""
+  return if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+    trimmed
+  } else {
+    "https://$trimmed"
+  }
+}
+
+private fun openExternalUrl(
+  context: Context,
+  rawUrl: String,
+  onError: (String) -> Unit,
+) {
+  val normalized = normalizeExternalUrl(rawUrl)
+  if (normalized.isEmpty()) {
+    onError("Tautan materi kosong")
+    return
+  }
+  val uri = runCatching { Uri.parse(normalized) }.getOrNull()
+  val scheme = uri?.scheme?.lowercase()
+  if (uri == null || (scheme != "http" && scheme != "https")) {
+    onError("Format tautan tidak valid")
+    return
+  }
   runCatching {
-    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     context.startActivity(intent)
+  }.onFailure {
+    onError("Tidak ada aplikasi yang dapat membuka tautan ini")
   }
 }
 
 private fun buildSanitizedHtmlDoc(body: String, isDark: Boolean): String {
+  val safeBody = CourseHelpers.sanitizeModuleHtml(body)
   val bg = if (isDark) "#0E1C14" else "#FFFFFF"
   val ink = if (isDark) "#EFF5F1" else "#12241A"
   val accent = if (isDark) "#4FD08A" else "#00753A"
@@ -540,7 +1034,7 @@ private fun buildSanitizedHtmlDoc(body: String, isDark: Boolean): String {
         a { color: $accent; }
       </style>
     </head>
-    <body>$body</body>
+    <body>$safeBody</body>
     </html>
   """.trimIndent()
 }

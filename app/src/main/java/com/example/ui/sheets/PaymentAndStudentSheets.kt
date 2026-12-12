@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,6 +69,8 @@ import com.example.ui.components.TwoStepDeleteButton
 import com.example.ui.components.premiumFieldColors
 import com.example.ui.theme.LocalExtendedColors
 import com.example.util.CourseHelpers
+import com.example.util.CourseNotifier
+import com.example.util.PdfReceiptGenerator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -133,11 +136,17 @@ fun EditPembayaranSheet(
             if (editing == null) {
               val s = CourseHelpers.findSiswa(state, newId)
               val rem = s?.let { CourseHelpers.studentRemaining(state, it) } ?: 0L
-              if (rem > 0L) jumlah = rem.toString()
+              jumlah = if (rem > 0L) rem.toString() else ""
             }
           },
           modifier = Modifier.fillMaxWidth(),
           testTag = "bayar_siswa_picker",
+        )
+      } else {
+        Text(
+          "Belum ada siswa yang masuk kelas. Tambahkan siswa ke kelas terlebih dahulu.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
       OutlinedTextField(
@@ -180,6 +189,7 @@ fun EditPembayaranSheet(
         GhostButton(text = "Batal", onClick = onDismiss)
         PrimaryButton(
           text = "Simpan",
+          enabled = studentOptions.isNotEmpty(),
           onClick = {
             val amt = jumlah.toLongOrNull() ?: 0L
             if (siswaId.isBlank() || amt <= 0L) {
@@ -203,6 +213,7 @@ fun StudentHistorySheet(
   onDismiss: () -> Unit,
   onAddPaymentForStudent: (Siswa) -> Unit,
   onEditPayment: (Pembayaran) -> Unit,
+  onError: (String) -> Unit,
 ) {
   val context = LocalContext.current
   val ext = LocalExtendedColors.current
@@ -285,6 +296,21 @@ fun StudentHistorySheet(
           }
         }
       }
+
+      GhostButton(
+        text = "Cetak / Bagikan Kwitansi PDF",
+        onClick = {
+          runCatching {
+            val file = PdfReceiptGenerator.generatePaymentReceipt(context, state, student)
+            val shared = CourseNotifier.sharePdf(context, file, "Kwitansi Pembayaran - ${student.nama}")
+            if (!shared) onError("Tidak ada aplikasi untuk membagikan/membuka PDF")
+          }.onFailure {
+            onError("Gagal membuat kwitansi PDF")
+          }
+        },
+        modifier = Modifier.fillMaxWidth(),
+        testTag = "history_export_pdf_button",
+      )
 
       val waPhone = CourseHelpers.normalizeWhatsAppPhone(student.hp)
       if (waPhone.isNotBlank()) {
@@ -424,7 +450,16 @@ fun ReviewConfirmationSheet(
   val student = CourseHelpers.findSiswa(state, kf.siswa)
   val rem = student?.let { CourseHelpers.studentRemaining(state, it) } ?: 0L
   val proofBitmap = remember(kf.bukti) { CourseHelpers.decodeDataUriBitmap(kf.bukti) }
+  DisposableEffect(proofBitmap) {
+    onDispose {
+      if (proofBitmap != null && !proofBitmap.isRecycled) {
+        proofBitmap.recycle()
+      }
+    }
+  }
   var alasan by remember(kf.id) { mutableStateOf("") }
+  var isSubmitting by remember(kf.id) { mutableStateOf(false) }
+  val canAct = kf.st == "menunggu" && !isSubmitting
 
   ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
     Column(
@@ -455,7 +490,7 @@ fun ReviewConfirmationSheet(
         }
       }
 
-      if (proofBitmap != null) {
+      if (proofBitmap != null && !proofBitmap.isRecycled) {
         Text("Bukti transfer", style = MaterialTheme.typography.titleSmall)
         Surface(
           modifier = Modifier.fillMaxWidth(),
@@ -488,11 +523,17 @@ fun ReviewConfirmationSheet(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Button(
-          onClick = { onReject(kf.id, alasan.trim().ifBlank { "Tidak cocok" }) },
+          onClick = {
+            if (canAct) {
+              isSubmitting = true
+              onReject(kf.id, alasan.trim().ifBlank { "Tidak cocok" })
+            }
+          },
+          enabled = canAct,
           colors = ButtonDefaults.buttonColors(containerColor = ext.badBg, contentColor = ext.badFg),
           shape = RoundedCornerShape(14.dp),
           border = BorderStroke(1.dp, ext.badFg.copy(alpha = 0.30f)),
-          modifier = Modifier.defaultMinSize(minHeight = 46.dp).testTag("reject_kf_button"),
+          modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("reject_kf_button"),
         ) {
           Text("Tolak", fontWeight = FontWeight.Bold)
         }
@@ -500,7 +541,13 @@ fun ReviewConfirmationSheet(
         GhostButton(text = "Nanti", onClick = onDismiss)
         PrimaryButton(
           text = "Terima",
-          onClick = { onAccept(kf.id) },
+          enabled = canAct,
+          onClick = {
+            if (canAct) {
+              isSubmitting = true
+              onAccept(kf.id)
+            }
+          },
           testTag = "accept_kf_button",
         )
       }
@@ -531,6 +578,13 @@ fun StudentConfirmTransferSheet(
   var isSubmitting by remember { mutableStateOf(false) }
 
   val proofBitmap = remember(buktiDataUri) { CourseHelpers.decodeDataUriBitmap(buktiDataUri) }
+  DisposableEffect(proofBitmap) {
+    onDispose {
+      if (proofBitmap != null && !proofBitmap.isRecycled) {
+        proofBitmap.recycle()
+      }
+    }
+  }
   val rekOptions = remember(state.rek) { state.rek.map { it.id to "${it.bank} ${it.no} (${it.nama})" } }
 
   val photoPicker =
@@ -606,7 +660,7 @@ fun StudentConfirmTransferSheet(
           modifier = Modifier.fillMaxWidth(),
           testTag = "pick_bukti_button",
         )
-        if (proofBitmap != null) {
+        if (proofBitmap != null && !proofBitmap.isRecycled) {
           Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = PremiumFieldShape,
@@ -790,6 +844,114 @@ fun SemesterSettingsSheet(
             }
           },
           testTag = "save_semester_button",
+        )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChangeStudentPinSheet(
+  studentName: String,
+  onDismiss: () -> Unit,
+  onSubmit: (String, String, String, (Boolean) -> Unit) -> Unit,
+) {
+  val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+  var oldPin by remember { mutableStateOf("") }
+  var newPin by remember { mutableStateOf("") }
+  var confirmPin by remember { mutableStateOf("") }
+  var errorMsg by remember { mutableStateOf<String?>(null) }
+  var isSaving by remember { mutableStateOf(false) }
+
+  ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    Column(
+      modifier =
+        Modifier.fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .navigationBarsPadding()
+          .imePadding()
+          .padding(horizontal = 20.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      SheetHeader(
+        title = "Ganti PIN Login",
+        subtitle = "Akun: ${studentName.ifBlank { "Siswa" }} · Gunakan 4–6 digit angka",
+      )
+      OutlinedTextField(
+        value = oldPin,
+        onValueChange = {
+          oldPin = it.filter(Char::isDigit).take(6)
+          errorMsg = null
+        },
+        label = { Text("PIN lama") },
+        placeholder = { Text("4–6 digit angka") },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+        shape = PremiumFieldShape,
+        colors = premiumFieldColors(),
+        modifier = Modifier.fillMaxWidth().testTag("student_old_pin_input"),
+      )
+      OutlinedTextField(
+        value = newPin,
+        onValueChange = {
+          newPin = it.filter(Char::isDigit).take(6)
+          errorMsg = null
+        },
+        label = { Text("PIN baru (4–6 digit)") },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+        shape = PremiumFieldShape,
+        colors = premiumFieldColors(),
+        modifier = Modifier.fillMaxWidth().testTag("student_new_pin_input"),
+      )
+      OutlinedTextField(
+        value = confirmPin,
+        onValueChange = {
+          confirmPin = it.filter(Char::isDigit).take(6)
+          errorMsg = null
+        },
+        label = { Text("Ulangi PIN baru") },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+        shape = PremiumFieldShape,
+        colors = premiumFieldColors(),
+        modifier = Modifier.fillMaxWidth().testTag("student_confirm_pin_input"),
+      )
+      if (!errorMsg.isNullOrBlank()) {
+        Text(
+          text = errorMsg!!,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.error,
+          modifier = Modifier.testTag("change_pin_error_text"),
+        )
+      }
+      HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+        horizontalArrangement = Arrangement.End,
+      ) {
+        GhostButton(text = "Batal", onClick = onDismiss)
+        Spacer(Modifier.width(10.dp))
+        PrimaryButton(
+          text = if (isSaving) "Menyimpan..." else "Simpan PIN",
+          enabled = !isSaving,
+          onClick = {
+            val localErr = CourseHelpers.validateStudentPinChange(oldPin, newPin, confirmPin)
+            if (localErr != null) {
+              errorMsg = localErr
+              return@PrimaryButton
+            }
+            isSaving = true
+            onSubmit(oldPin, newPin, confirmPin) { ok ->
+              isSaving = false
+              if (ok) onDismiss()
+            }
+          },
+          testTag = "submit_change_pin_button",
         )
       }
     }
